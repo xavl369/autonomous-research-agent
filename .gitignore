@@ -1,0 +1,17 @@
+# Secrets. .env holds the real TAVILY_API_KEY -- see .env.example for the shape.
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Agent output. Every run writes runs/<run_id>/ with a report, a run.json and the PDFs
+# it archived; papers/ and reports/ are the legacy flat equivalents for stages 1-3.
+# These are generated artefacts, and the PDFs are third-party papers -- not ours to
+# redistribute in a repo.
+runs/
+papers/
+reports/
+
+# Local Claude Code permissions, machine-specific.
+.claude/settings.local.json
