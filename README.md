@@ -1,0 +1,139 @@
+# Research agent
+
+An autonomous research agent built on the [Claude Agent SDK](https://docs.claude.com/en/api/agent-sdk/overview). Give it a topic in any field — science, history, law, economics, policy — and it works the topic end to end on its own: searching the web, reading primary sources, archiving the PDFs it relied on, and writing a cited markdown report.
+
+It does not ask you anything once it starts. Everything it needs arrives in a single opening brief, and "finished" is defined as a file on disk that the code checks for — not as the agent's own claim to have finished.
+
+```
+python research_agent.py "how noise-cancelling headphones work" \
+    --question "What is the signal-processing principle?" \
+    --question "What are its physical limits?"
+```
+
+```
+runs/how-noise-cancelling-headphones-work-20260820-232909/
+├── report.md          # cited, ~3,700 words
+├── run.json           # the brief, the cost, the outcome
+└── papers/            # 10 archived PDFs
+```
+
+## Requirements
+
+- **Python 3.11** (a conda env named `claude-agent-sdk` is what this was developed against)
+- **Node.js** and the **Claude Code CLI**, authenticated. The SDK shells out to the CLI as its transport, so it uses the CLI's own login — there is no `ANTHROPIC_API_KEY` to set.
+- A **Tavily API key** for web search. [1,000 free credits/month](https://app.tavily.com).
+
+```
+conda activate claude-agent-sdk
+pip install -r requirements.txt
+cp .env.example .env        # then paste your Tavily key into it
+```
+
+Without the Tavily key the search tools return an explanatory error and the rest of the agent still runs — it just has nothing to research with.
+
+## Running it
+
+**Command line:**
+
+```
+python research_agent.py                          # runs the worked EXAMPLE_BRIEF
+python research_agent.py "the 1848 revolutions"   # any field
+python research_agent.py "topic" --question "..." --question "..." --min-sources 12
+```
+
+| Flag | Default | What it does |
+| --- | --- | --- |
+| `--goal` | derived from the topic | What the research must establish |
+| `--question` | none | A question the report must answer. Repeatable |
+| `--audience` | technically literate non-specialist | Who the report is written for |
+| `--recency` | last five years, older where standard | How to weigh recent against older sources |
+| `--min-sources` | 8 | Minimum distinct sources |
+| `--max-turns` | 40 | Turn ceiling |
+| `--budget` | 5.00 | Spend cap in USD — see the caveat below |
+| `--parallel` / `--no-parallel` | from `.env` | Fan out across sub-researchers |
+
+It exits `0` when the report was written and `1` when it wasn't, so runs can be scripted.
+
+**Web interface:**
+
+```
+streamlit run app.py
+```
+
+A single page: a sidebar form for starting a run, and a browser for every run on disk — each report and each archived PDF, rendered in place. It reads the `runs/` folder directly, so runs started from the command line show up there too. A run occupies the browser tab for the few minutes it takes.
+
+## Configuration
+
+`.env`, next to the script, loaded at import. A real exported environment variable takes precedence, so you can shadow any of these per shell.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `TAVILY_API_KEY` | — | Required for the search and extract tools |
+| `RESEARCH_PARALLEL` | `false` | Turn on parallel sub-researchers |
+| `RESEARCH_PARALLEL_WORKERS` | `3` | How many run at once (1–6) |
+
+`.env` is gitignored because it holds a real key. `.env.example` documents the shape.
+
+## Parallel sub-researchers
+
+Off by default. When enabled, each question in the brief gets its own agent, all running at once, each returning a cited memo; a lead agent then synthesises the memos into the report.
+
+The point is **context** as much as speed. The lead never sees the pages a sub-researcher read — only the memo it hands back — so a run covers considerably more ground than a single context window holds. A worker that fails costs its question, not the run: the gap is reported to the lead, which researches it directly.
+
+Enable it in `.env`, per run with `--parallel`, or with the checkbox in the web UI.
+
+**It costs roughly (workers + 1) times as much.** Budget accordingly.
+
+## Cost, and what the numbers mean
+
+`--budget` is a **brake, not a hard stop.** The CLI checks spend *between* model requests, so one expensive turn sails past the cap — a measured run capped at $1.00 spent $2.02. Plan for roughly 2× the figure you pass, and watch for `OVERSHOT` in the run summary. In parallel mode that overshoot applies *per worker*.
+
+A typical single-agent run is $2–4 and a few minutes. Every run prints a summary — goal achieved yes/no, report size, PDFs archived, turns, cost against cap, and why it stopped.
+
+**Trust the summary, not the agent's closing message.** An agent that stopped early will happily describe itself as finished; the summary reflects what is actually on disk.
+
+## How it works
+
+The agent was built in stages, and every stage is still present and callable — the earlier ones are kept deliberately as baselines to compare against:
+
+| Stage | Entry point | What it demonstrates |
+| --- | --- | --- |
+| 1 | `ask()` | Stateless one-off queries via `query()` |
+| 2 | `run_conversation()` | Multi-turn memory via one `ClaudeSDKClient` session |
+| 3 | `run_research()` | Custom tools on an in-process SDK MCP server |
+| 4 | `run_autonomous_research()` | The autonomous agent — **this is what `main()` runs** |
+| 5 | `app.py` | Per-run folders and the Streamlit UI |
+| 6 | `--parallel` | Fan-out across sub-researchers, off by default |
+
+Four custom tools, all on one in-process MCP server. The built-in Claude Code tools (Bash, Read, Write) are disabled, so `save_report` is the agent's only way to write anything at all:
+
+- **`web_search`** — Tavily, with results ranked by a credibility heuristic (journals, preprint servers, `.edu`/`.gov`) and PDF links surfaced separately
+- **`web_extract`** — pulls a source's full text, so arguments rest on documents rather than search snippets
+- **`download_pdfs`** — archives sources, validating magic bytes because paywalls return HTML with a `200`
+- **`save_report`** — the only delivery channel; filenames are treated as untrusted input
+
+### Why it actually finishes
+
+"Keep working until the goal is achieved" is not a mechanism — a prompt cannot make it true. Three pieces do the work:
+
+1. **The whole task is specified up front.** A `ResearchBrief` packs goal, questions, audience, source bar, structure, output path and the definition of done into one opening prompt. Long-horizon runs drift when the goal is assembled across several interactive turns.
+2. **The output path is chosen by code, not the model.** So "is it done?" is a file check — objective, needing no second model to judge it.
+3. **A completion gate.** After each turn the code checks for the report and, if it is missing, re-prompts in the same session. This catches the characteristic autonomous failure: ending a turn on "next I'll write the report".
+
+## Repository layout
+
+```
+research_agent.py     the agent: all six stages, four tools, one option builder
+app.py                the Streamlit interface
+.env.example          configuration template
+.streamlit/           theme
+runs/                 output, one folder per run (gitignored)
+```
+
+Both source files are heavily commented, and the comments carry the reasoning rather than restating the code — why `tools=[]` stays empty, why the extract character budget is not optional, why there is deliberately no "double-check your work" instruction in the system prompt. Read the comment before changing the line under it; several of them look arbitrary and are not.
+
+## Known limits
+
+- **One run at a time per process.** The active run folder is module state; the web UI serialises runs. Don't add background or parallel *runs* without replacing it with a per-task context.
+- **No test suite in the repo yet**, and no linter configured.
+- The legacy flat `papers/` and `reports/` directories are still used by stages 1–3, which have no run folder of their own. The web UI does not show them.
