@@ -17,3 +17,6 @@ reports/
 # notes it works from. Both live on disk, neither is version-controlled here.
 .claude/
 CLAUDE.md
+
+# pytest
+.pytest_cache/

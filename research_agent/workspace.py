@@ -1,0 +1,154 @@
+"""Where a run's artefacts live, and how the file-writing tools find that place.
+
+The tools do not take a destination argument. Which folder a run writes to is our
+decision, not the model's, and an in-process MCP server means the handlers can read this
+module's state directly instead of being told.
+
+This used to be a bare module-level ``Path`` global. It is now an object behind a small
+interface, which buys three things: the fallback for stages 1-3 becomes a subclass rather
+than a conditional inside two helpers, a test can activate a temporary workspace without
+touching module internals, and the one-run-at-a-time constraint has somewhere to be
+written down rather than being folklore.
+"""
+
+from __future__ import annotations
+
+import json
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator
+
+from .config import PAPERS_DIR, REPORTS_DIR, RUN_META_FILENAME, RUNS_DIR
+
+
+class Workspace:
+    """The destinations one unit of work writes to."""
+
+    @property
+    def papers_dir(self) -> Path:
+        raise NotImplementedError
+
+    @property
+    def reports_dir(self) -> Path:
+        raise NotImplementedError
+
+
+class LegacyWorkspace(Workspace):
+    """The flat pools used by stages 1-3, which have no run folder of their own.
+
+    Files already in papers/ and reports/ predate the per-run scheme; nothing migrates
+    them and the web UI does not show them.
+    """
+
+    @property
+    def papers_dir(self) -> Path:
+        return PAPERS_DIR
+
+    @property
+    def reports_dir(self) -> Path:
+        return REPORTS_DIR
+
+
+class RunWorkspace(Workspace):
+    """One autonomous run's folder: ``runs/<run_id>/`` holding the report and its PDFs."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    @property
+    def papers_dir(self) -> Path:
+        return self.root / "papers"
+
+    @property
+    def reports_dir(self) -> Path:
+        return self.root
+
+    def __repr__(self) -> str:  # shows up in test failures and debugging
+        return f"RunWorkspace({self.root.name!r})"
+
+
+# The ambient workspace the tools resolve against. Module state, so **one run at a time
+# per process** -- two concurrent runs would write into each other's folders. That is fine
+# for a local single-user app (Streamlit blocks the session's script thread during a run),
+# and it is *not* what stage 6 does: every sub-researcher in a fan-out belongs to the same
+# run and shares its folder deliberately. Adding background or parallel *runs* means
+# replacing this with a per-task context.
+_active: Workspace = LegacyWorkspace()
+
+
+def active_workspace() -> Workspace:
+    """The workspace the file-writing tools should target right now."""
+    return _active
+
+
+@contextmanager
+def activate(workspace: Workspace) -> Iterator[Workspace]:
+    """Point the file-writing tools at ``workspace`` for the duration of a run."""
+    global _active
+    previous = _active
+    _active = workspace
+    try:
+        yield workspace
+    finally:
+        _active = previous
+
+
+# --- run.json ----------------------------------------------------------------------
+# The filesystem is the source of truth for what runs exist. Metadata is written before
+# the agent starts and updated when it finishes, so a run that crashes or is killed still
+# leaves a labelled folder rather than nothing at all -- and a run made from the CLI shows
+# up in the web UI without either knowing about the other.
+
+
+def write_run_meta(run_dir: Path, **fields: Any) -> None:
+    """Merge ``fields`` into the run's run.json, creating it if needed."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    path = run_dir / RUN_META_FILENAME
+    meta: dict[str, Any] = {}
+    if path.exists():
+        try:
+            meta = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            meta = {}
+    meta.update(fields)
+    path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def load_run_meta(run_dir: Path) -> dict[str, Any]:
+    """Read one run's run.json, tolerating a missing or half-written file."""
+    try:
+        return json.loads((run_dir / RUN_META_FILENAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def list_runs() -> list[dict[str, Any]]:
+    """Every run folder, newest first, described well enough for a UI to render it."""
+    if not RUNS_DIR.is_dir():
+        return []
+
+    runs: list[dict[str, Any]] = []
+    for entry in RUNS_DIR.iterdir():
+        if not entry.is_dir():
+            continue
+        meta = load_run_meta(entry)
+        papers_dir = entry / "papers"
+        report = entry / meta.get("report_filename", "report.md")
+        runs.append(
+            {
+                "run_id": entry.name,
+                "dir": entry,
+                "topic": meta.get("topic") or entry.name,
+                "created_at": meta.get("created_at", ""),
+                "status": meta.get("status", "unknown"),
+                "achieved": bool(meta.get("achieved")),
+                "cost_usd": meta.get("cost_usd"),
+                "turns": meta.get("turns"),
+                "papers": sorted(papers_dir.glob("*.pdf")) if papers_dir.is_dir() else [],
+                "report_path": report if report.is_file() else None,
+                "meta": meta,
+            }
+        )
+
+    runs.sort(key=lambda r: (r["created_at"], r["run_id"]), reverse=True)
+    return runs

@@ -5,7 +5,7 @@ An autonomous research agent built on the [Claude Agent SDK](https://docs.claude
 It does not ask you anything once it starts. Everything it needs arrives in a single opening brief, and "finished" is defined as a file on disk that the code checks for — not as the agent's own claim to have finished.
 
 ```
-python research_agent.py "how noise-cancelling headphones work" \
+python -m research_agent "how noise-cancelling headphones work" \
     --question "What is the signal-processing principle?" \
     --question "What are its physical limits?"
 ```
@@ -36,9 +36,9 @@ Without the Tavily key the search tools return an explanatory error and the rest
 **Command line:**
 
 ```
-python research_agent.py                          # runs the worked EXAMPLE_BRIEF
-python research_agent.py "the 1848 revolutions"   # any field
-python research_agent.py "topic" --question "..." --question "..." --min-sources 12
+python -m research_agent                          # runs the worked EXAMPLE_BRIEF
+python -m research_agent "the 1848 revolutions"   # any field
+python -m research_agent "topic" --question "..." --question "..." --min-sources 12
 ```
 
 | Flag | Default | What it does |
@@ -54,6 +54,12 @@ python research_agent.py "topic" --question "..." --question "..." --min-sources
 
 It exits `0` when the report was written and `1` when it wasn't, so runs can be scripted.
 
+**Tests:**
+
+```
+python -m pytest
+```
+
 **Web interface:**
 
 ```
@@ -64,7 +70,7 @@ A single page: a sidebar form for starting a run, and a browser for every run on
 
 ## Configuration
 
-`.env`, next to the script, loaded at import. A real exported environment variable takes precedence, so you can shadow any of these per shell.
+`.env` at the project root, loaded when the package is imported. A real exported environment variable takes precedence, so you can shadow any of these per shell.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -101,7 +107,7 @@ The agent was built in stages, and every stage is still present and callable —
 | 1 | `ask()` | Stateless one-off queries via `query()` |
 | 2 | `run_conversation()` | Multi-turn memory via one `ClaudeSDKClient` session |
 | 3 | `run_research()` | Custom tools on an in-process SDK MCP server |
-| 4 | `run_autonomous_research()` | The autonomous agent — **this is what `main()` runs** |
+| 4 | `run_autonomous_research()` | The autonomous agent — **this is what the CLI runs** |
 | 5 | `app.py` | Per-run folders and the Streamlit UI |
 | 6 | `--parallel` | Fan-out across sub-researchers, off by default |
 
@@ -123,17 +129,30 @@ Four custom tools, all on one in-process MCP server. The built-in Claude Code to
 ## Repository layout
 
 ```
-research_agent.py     the agent: all six stages, four tools, one option builder
+research_agent/
+├── config.py         tunable constants and the env switches over them
+├── prompts.py        every system prompt
+├── briefs.py         ResearchBrief — the whole task, specified up front
+├── workspace.py      where artefacts land, and the run.json bookkeeping
+├── messaging.py      how messages reach a watcher (sinks)
+├── profiles.py       one profile per role the agent can play
+├── legacy.py         stages 1–3, kept as baselines
+├── cli.py            argument parsing
+├── tools/            the four custom tools and the MCP server
+└── pipeline/         running a brief: strategies, gate, summary, runner
 app.py                the Streamlit interface
+tests/                the pytest suite
 .env.example          configuration template
 .streamlit/           theme
 runs/                 output, one folder per run (gitignored)
 ```
 
-Both source files are heavily commented, and the comments carry the reasoning rather than restating the code — why `tools=[]` stays empty, why the extract character budget is not optional, why there is deliberately no "double-check your work" instruction in the system prompt. Read the comment before changing the line under it; several of them look arbitrary and are not.
+Modules are organised so that changing one thing means opening one file: prompts live only in `prompts.py`, spend limits only in `config.py`, and the definition of "done" only in `pipeline/gate.py`. `research_agent/__init__.py` is the public surface — importing `research_agent` gives you the API whatever moves underneath, which is why `app.py` needed no change when the single file became a package.
+
+The code is heavily commented, and the comments carry the reasoning rather than restating the code — why `tools=[]` stays empty, why the extract character budget is not optional, why there is deliberately no "double-check your work" instruction in the system prompt. Read the comment before changing the line under it; several of them look arbitrary and are not.
 
 ## Known limits
 
 - **One run at a time per process.** The active run folder is module state; the web UI serialises runs. Don't add background or parallel *runs* without replacing it with a per-task context.
-- **No test suite in the repo yet**, and no linter configured.
+- **No linter configured.** There is a pytest suite (`python -m pytest`), but it covers offline logic only — nothing that spends money runs automatically.
 - The legacy flat `papers/` and `reports/` directories are still used by stages 1–3, which have no run folder of their own. The web UI does not show them.
