@@ -123,6 +123,17 @@ def render_new_run_form() -> None:
             st.caption(
                 "Budget is a brake, not a hard stop -- a run can overshoot it by roughly 2x."
             )
+            parallel = st.checkbox(
+                "Parallel sub-researchers",
+                value=agent.parallel_enabled(),
+                help=(
+                    "Give each question its own agent, run them all at once, then have a "
+                    "lead agent synthesise their memos into the report. Covers more ground "
+                    "and finishes sooner, but spends several times as much. Starts wherever "
+                    f"{agent.PARALLEL_ENV_VAR} in .env leaves it; ticking it here overrides "
+                    "that for this run only."
+                ),
+            )
 
         submitted = st.form_submit_button(
             "Start research", icon=":material/play_arrow:", type="primary", width="stretch"
@@ -139,6 +150,7 @@ def render_new_run_form() -> None:
             "min_sources": min_sources,
             "max_turns": max_turns,
             "budget": budget,
+            "parallel": parallel,
         }
         st.rerun()
 
@@ -255,6 +267,7 @@ def execute_pending_run(spec: dict) -> None:
     st.caption(
         f"Writing to runs/{brief.run_id}/ · {agent.MODEL} · "
         f"{spec['max_turns']} turns · ${spec['budget']:.2f} budget"
+        + (" · parallel sub-researchers" if spec.get("parallel") else "")
     )
 
     lines: list[str] = []
@@ -267,6 +280,9 @@ def execute_pending_run(spec: dict) -> None:
                     max_turns=spec["max_turns"],
                     max_budget_usd=spec["budget"],
                     on_message=make_renderer(log, lines),
+                    # spec.get, not spec[...]: a pending dict from a session that
+                    # predates this option should fall back to the .env setting.
+                    parallel=spec.get("parallel"),
                 )
             )
         except Exception as exc:  # surfaced in the UI rather than only in the terminal

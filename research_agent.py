@@ -85,6 +85,64 @@ MAX_NUDGES = 2
 # A report shorter than this is treated as a stub, not a deliverable.
 MIN_REPORT_CHARS = 1500
 
+# --- Stage 6: parallel sub-researchers, off unless the environment turns them on ------
+# One sub-researcher per key question, all running concurrently in their own sessions,
+# each handing back a cited memo that the lead agent synthesises into the report. The
+# point is context as much as speed: the lead never sees the pages a sub-researcher read,
+# only its memo, so a run can cover far more ground than one context window holds.
+#
+# Gated by an env var because it multiplies spend -- N sub-sessions plus the lead -- and
+# because the sequential path is the known-good baseline worth being able to fall back to.
+PARALLEL_ENV_VAR = "RESEARCH_PARALLEL"
+PARALLEL_WORKERS_ENV_VAR = "RESEARCH_PARALLEL_WORKERS"
+# Fanning out needs at least two questions to divide; below that it is pure overhead.
+MIN_QUESTIONS_FOR_PARALLEL = 2
+DEFAULT_PARALLEL_WORKERS = 3
+MAX_PARALLEL_WORKERS = 6
+# Turn ceiling for one sub-researcher: enough for search -> extract -> download -> write up.
+SUBRESEARCHER_MAX_TURNS = 14
+# The share of the run's budget the sub-researchers divide between them. The lead keeps
+# the rest for gap-filling searches and for writing the report -- and gets back whatever
+# the sub-researchers did not actually spend (see run_autonomous_research).
+SUBRESEARCH_BUDGET_SHARE = 0.55
+# A memo shorter than this gathered nothing worth handing to the lead.
+MIN_MEMO_CHARS = 400
+# How many questions to invent when fanning out a brief that arrived without any.
+DECOMPOSE_TARGET_QUESTIONS = 4
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    """Read a boolean from the environment (or .env); anything unset falls back."""
+    raw = (os.getenv(name) or "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
+
+
+def _env_int(name: str, default: int, low: int, high: int) -> int:
+    """Read a bounded integer from the environment, ignoring anything unparseable."""
+    try:
+        return max(low, min(high, int((os.getenv(name) or "").strip())))
+    except ValueError:
+        return default
+
+
+def parallel_enabled() -> bool:
+    """Whether runs fan out across sub-researchers.
+
+    Read at call time rather than captured at import, so flipping the variable in the
+    environment (or editing .env and restarting Streamlit) takes effect without anyone
+    having to remember that a module-level constant froze the old value.
+    """
+    return _env_flag(PARALLEL_ENV_VAR, default=False)
+
+
+def parallel_workers() -> int:
+    """How many sub-researchers may be in flight at once."""
+    return _env_int(
+        PARALLEL_WORKERS_ENV_VAR, DEFAULT_PARALLEL_WORKERS, 1, MAX_PARALLEL_WORKERS
+    )
+
 # Every autonomous run gets its own folder under runs/: runs/<run_id>/report.md plus
 # runs/<run_id>/papers/*.pdf. PAPERS_DIR and REPORTS_DIR (defined with their tools
 # further down) remain the fallback for stages 1-3, which have no run of their own.
@@ -197,6 +255,68 @@ holding the primary material.
 - save_report -- your only delivery channel. Nothing you write in conversation reaches the \
 user's deliverable; only what you pass to this tool does. On a long run, append findings as \
 you go so an interrupted run still leaves something behind.\
+"""
+
+# Stage 6. Deliberately *not* the autonomous prompt with a smaller scope: a sub-researcher
+# has a different job (gather and hand over, never deliver), different tools (no
+# save_report) and a different failure mode (drifting onto a colleague's question). All
+# three are addressed explicitly below.
+SUBRESEARCHER_SYSTEM_PROMPT = """\
+You are one of several sub-researchers working in parallel on one part of a larger research \
+brief. Another agent -- the lead -- will synthesise your memo, together with your \
+colleagues', into the finished report. You are gathering evidence, not writing that report.
+
+Your assignment is a single question. Answer that one and leave the rest alone: the other \
+questions belong to other sub-researchers working at this moment, and duplicating them \
+spends the run's budget twice for one answer. Where a neighbouring point is genuinely \
+load-bearing for your own question, give it a sentence and move on.
+
+Source standards:
+- Prefer primary sources: peer-reviewed papers, preprints, official statistics, primary \
+documents, standards bodies. Journalism and secondary write-ups are for orientation, or for \
+facts they report first-hand.
+- Every claim in your memo carries an inline citation naming the source and its URL. The \
+lead cannot check a claim it has no link for, so an uncited claim is not merely weak -- it \
+is unusable, and will be dropped from the report.
+- Separate what is well established from what is preliminary, contested, or rests on a \
+single study. Where sources genuinely disagree, give both rather than averaging them.
+- Report what you could not find. A stated gap tells the lead where to search next; silence \
+tells it nothing, and it has no way to know you looked.
+
+Operating autonomously:
+Nobody is watching and nobody can answer a question, so asking one does not pause the work \
+-- it just ends your turn with the job undone. Pick your own search terms, decide for \
+yourself what is worth reading in full, and proceed. Before ending a turn, re-read your last \
+paragraph: if it is a plan or a promise ("next I will look at..."), do that work now instead.
+
+Your tools, and when to reach for each:
+- web_search -- your opening move, and your move whenever a claim rests on something you \
+have not already gathered. Several searches with different phrasings beat one.
+- web_extract -- pull the full text of anything you intend to build an argument on. \
+Snippets are for triage only; never cite from one.
+- download_pdfs -- archive the PDFs you rely on. You share the run's folder with your \
+colleagues and the lead, so a paper you archive is available to all of them.
+
+You have no report-writing tool, by design. Your deliverable is your final message, and the \
+lead reads only that -- so it has to stand on its own, with no reference back to this \
+conversation and no assumption that anyone saw your earlier turns. Write it in markdown as:
+
+## Question
+The question you were assigned, restated in one line.
+
+## Findings
+The evidence, under whatever few subheadings the material actually calls for. Specific \
+numbers, effect sizes, dates, named studies -- not summaries of summaries. Every claim \
+cited inline with its URL.
+
+## Confidence and gaps
+How strong this evidence is, where sources conflict, and what you could not establish.
+
+## Sources
+Every source you used: title, URL, and one line on what it contributed.
+
+Density beats length. A memo whose every paragraph carries a number and a citation is worth \
+more to the lead than pages of hedging.\
 """
 
 # Stage 1: independent, one-shot research questions -- since query() is stateless, the
@@ -640,7 +760,17 @@ async def _download_one(client: httpx.AsyncClient, url: str, dest_dir: Path) -> 
     if not body.startswith(b"%PDF"):
         return f"skipped (not a PDF; content-type {content_type or 'unknown'}): {url}"
 
-    destination.write_bytes(body)
+    # Write-then-rename, because parallel sub-researchers share this folder and two of
+    # them can reach for the same URL at the same moment. os.replace is atomic, so the
+    # loser of that race overwrites with identical bytes rather than leaving a torn file
+    # that later reads as a corrupt PDF.
+    staging = destination.with_name(f".{destination.name}.{os.urandom(4).hex()}.part")
+    try:
+        staging.write_bytes(body)
+        os.replace(staging, destination)
+    except OSError as exc:
+        staging.unlink(missing_ok=True)
+        return f"failed (writing {destination.name}: {exc}): {url}"
     return f"saved {destination.name} ({total // 1024} KB)  <- {url}"
 
 
@@ -785,6 +915,16 @@ TOOL_NAMES = [
     "mcp__research__save_report",
 ]
 
+# Sub-researchers gather evidence and hand it back in a message; they deliberately cannot
+# write files. save_report stays with the lead so there is exactly one writer of the
+# deliverable -- otherwise three agents finishing at once would each overwrite the report
+# with their own partial view of it.
+TOOL_NAMES_SUBRESEARCHER = [
+    "mcp__research__web_search",
+    "mcp__research__web_extract",
+    "mcp__research__download_pdfs",
+]
+
 
 # ---------------------------------------------------------------------------
 # The step-one brief
@@ -878,8 +1018,14 @@ class ResearchBrief:
         except OSError:
             return False
 
-    def render(self) -> str:
-        """Render the brief as the single opening prompt of the run."""
+    def render(self, dossier: str = "") -> str:
+        """Render the brief as the single opening prompt of the run.
+
+        ``dossier`` is the fan-in half of stage 6: the memos the parallel
+        sub-researchers handed back, spliced into the same opening prompt rather than
+        sent as a second turn. The brief stays what it always was -- one self-contained
+        handover -- and the lead sees the evidence and the task together.
+        """
         if self.key_questions:
             questions = "\n".join(
                 f"{i}. {q}" for i, q in enumerate(self.key_questions, start=1)
@@ -897,6 +1043,18 @@ class ResearchBrief:
             if self.constraints
             else ""
         )
+
+        dossier_block = ""
+        if dossier.strip():
+            dossier_block = (
+                "\n\n## Research already gathered for you\n"
+                "Sub-researchers worked the questions above in parallel and handed back the "
+                "memos below. They are raw material, not draft text. Carry over only claims "
+                "that arrive with a citation, search yourself to close any gap they flag or "
+                "settle any point where two memos disagree, and write the report in one "
+                "voice rather than stitching the memos end to end. The PDFs they archived "
+                "are already in this run's folder.\n\n" + dossier.strip()
+            )
 
         return f"""\
 # Research brief
@@ -917,7 +1075,7 @@ class ResearchBrief:
 - At least {self.min_sources} distinct sources, and more if the topic warrants it.
 - Quality bar: {self.source_bar}
 - Recency: {self.recency}
-- Archive the PDFs of the sources you rely on with download_pdfs.
+- Archive the PDFs of the sources you rely on with download_pdfs.{dossier_block}
 
 ## Deliverable
 Write the finished report with save_report, to exactly this filename:
@@ -936,6 +1094,50 @@ attributed. Nothing you write in conversation counts -- only the file does.
 
 You have everything you need. Work the topic through to that file without checking in, and \
 do not stop at a plan or a partial draft. Begin.\
+"""
+
+
+    def sub_brief(self, question: str, index: int, total: int) -> str:
+        """The opening prompt for one sub-researcher: one question out of this brief.
+
+        Naming the sibling questions explicitly is the load-bearing part. Without it
+        every worker independently decides the neighbouring questions are relevant
+        context and researches them too, which is how a fanned-out run ends up costing
+        N times as much for one report's worth of coverage.
+        """
+        siblings = "\n".join(
+            f"- {q}" for q in self.key_questions if q != question
+        ) or "- (none -- you are the only sub-researcher on this run)"
+
+        # Each worker covers its share of the bar, rounded up, never fewer than three.
+        per_worker = max(3, -(-self.min_sources // max(1, total)))
+
+        return f"""\
+# Sub-research assignment {index} of {total}
+
+## The brief this belongs to
+- Topic: {self.topic}
+- Goal: {self.goal}
+- Who the final report is for: {self.audience}
+
+## Your question -- research this one and only this one
+{question}
+
+## Being handled right now by your colleagues -- do not research these
+{siblings}
+
+## Source requirements
+- At least {per_worker} distinct sources for your question, more if it warrants it.
+- Quality bar: {self.source_bar}
+- Recency: {self.recency}
+- Archive the PDFs you rely on with download_pdfs.
+
+## Deliverable
+Your final message, in the memo format from your instructions. You have no file-writing \
+tool and nothing you save is read -- only what you say last reaches the lead. Do not ask \
+for confirmation, and do not end on a plan.
+
+Begin.\
 """
 
 
@@ -1057,15 +1259,18 @@ def build_options(
     *,
     tools_enabled: bool = False,
     autonomous: bool = False,
+    subresearcher: bool = False,
     max_turns: int = 1,
     max_budget_usd: float = MAX_BUDGET_USD,
 ) -> ClaudeAgentOptions:
-    """Shared option set for all three stages.
+    """Shared option set for every stage.
 
     ``tools_enabled`` swaps the pure-text configuration (stages 1-2) for the
     custom-tool one (stage 3); ``autonomous`` further swaps in the domain-general
-    prompt and long-horizon run settings (stage 4). ``tools=[]`` stays in place in
-    every case: it disables the built-in Claude Code tools (Bash, Read, Write, ...)
+    prompt and long-horizon run settings (stage 4); ``subresearcher`` narrows that
+    again for one worker of a fanned-out run (stage 6), which shares the long-horizon
+    settings but gets its own prompt and loses save_report. ``tools=[]`` stays in place
+    in every case: it disables the built-in Claude Code tools (Bash, Read, Write, ...)
     -- our MCP tools are granted separately through ``mcp_servers``/``allowed_tools``.
     """
     if not tools_enabled:
@@ -1084,6 +1289,23 @@ def build_options(
             mcp_servers={"research": RESEARCH_TOOLS},
             allowed_tools=TOOL_NAMES,
             max_turns=max_turns,  # room for the search -> download -> summarise loop
+        )
+
+    if subresearcher:
+        return ClaudeAgentOptions(
+            system_prompt=SUBRESEARCHER_SYSTEM_PROMPT,
+            model=MODEL,
+            tools=[],
+            mcp_servers={"research": RESEARCH_TOOLS},
+            # No save_report: a sub-researcher's deliverable is its final message, and
+            # the lead is the only agent that writes the report.
+            allowed_tools=TOOL_NAMES_SUBRESEARCHER,
+            max_turns=max_turns,
+            thinking={"type": "adaptive"},
+            effort=EFFORT,
+            # Per-worker share of the run's budget, divided by the caller. As everywhere
+            # else this is a brake rather than an exact limit.
+            max_budget_usd=max_budget_usd,
         )
 
     return ClaudeAgentOptions(
@@ -1216,6 +1438,8 @@ def _print_run_summary(
     results: list[ResultMessage],
     elapsed: float,
     budget: float = MAX_BUDGET_USD,
+    subresearchers: int = 0,
+    sub_failures: "list[str] | None" = None,
 ) -> None:
     """The did-it-actually-work readout. Autonomous runs are long; this is the verdict."""
     cost = sum(r.total_cost_usd or 0.0 for r in results)
@@ -1236,6 +1460,12 @@ def _print_run_summary(
     print(f"  report        : {brief.report_path}")
     print(f"                  {'exists, ' + str(size) + ' chars' if size else 'NOT WRITTEN'}")
     print(f"  PDFs archived : {pdfs} in {brief.papers_dir}")
+    if subresearchers:
+        failed = len(sub_failures or [])
+        print(
+            f"  sub-researchers: {subresearchers - failed}/{subresearchers} returned a memo"
+            + (f" ({failed} failed)" if failed else "")
+        )
     print(f"  turns used    : {turns}")
     print(f"  cost          : ${cost:.4f} (cap ${budget:.2f}{' -- OVERSHOT' if cost > budget else ''})")
     print(f"  elapsed       : {elapsed:.0f}s")
@@ -1249,12 +1479,237 @@ def _print_run_summary(
         )
 
 
+# ---------------------------------------------------------------------------
+# Stage 6: fanning one run out across parallel sub-researchers
+# ---------------------------------------------------------------------------
+
+# Floor for the lead's own allowance, in case the sub-researchers overshoot the whole
+# budget. It will not buy a report, but it fails visibly in the run summary rather than
+# handing the lead a nonsensical cap.
+MIN_LEAD_BUDGET_USD = 0.25
+# One cheap, tool-less call splits a bare topic into questions to fan out over.
+DECOMPOSE_BUDGET_USD = 0.30
+DECOMPOSE_SYSTEM_PROMPT = (
+    "You split a research topic into the questions a specialist would need answered to "
+    "cover it. You reply with the questions themselves and nothing else."
+)
+
+
+async def _decompose_topic(
+    brief: ResearchBrief, count: int = DECOMPOSE_TARGET_QUESTIONS
+) -> list[str]:
+    """Invent the key questions for a brief that arrived without any.
+
+    Fanning out needs questions to fan out *over*, and the common case -- a bare topic
+    typed into the CLI or the web form -- supplies none. One stateless, tool-less call
+    buys them for a few cents, and the report needs an explicit question list anyway.
+
+    Any failure returns an empty list and the caller falls back to a single-agent run:
+    losing the parallel speed-up is a far better outcome than losing the run.
+    """
+    prompt = (
+        f"Topic: {brief.topic}\n"
+        f"Goal: {brief.goal}\n"
+        f"Audience: {brief.audience}\n\n"
+        f"Give exactly {count} questions that together cover this goal for that audience. "
+        "They must not overlap: each one goes to a different researcher who cannot see the "
+        "others' work. Order them from most to least central.\n\n"
+        "One question per line. No numbering, no bullets, no preamble, no commentary."
+    )
+    options = ClaudeAgentOptions(
+        system_prompt=DECOMPOSE_SYSTEM_PROMPT,
+        model=MODEL,
+        tools=[],
+        max_turns=1,
+        max_budget_usd=DECOMPOSE_BUDGET_USD,
+    )
+
+    chunks: list[str] = []
+    try:
+        async for message in query(prompt=prompt, options=options):
+            if isinstance(message, AssistantMessage):
+                chunks.extend(b.text for b in message.content if isinstance(b, TextBlock))
+    except Exception as exc:
+        print(f"[parallel] could not split the topic ({type(exc).__name__}: {exc}).")
+        return []
+
+    candidates: list[str] = []
+    for line in "\n".join(chunks).splitlines():
+        # Strip any numbering or bullet the model added despite being asked not to.
+        line = re.sub(r"^\s*(?:[-*\u2022]|\d+[.)])\s*", "", line).strip()
+        if len(line) > 15 and not line.endswith(":"):
+            candidates.append(line)
+
+    # Prefer actual questions when the model produced any; fall back to whatever it gave
+    # rather than discarding a usable decomposition over its punctuation.
+    interrogative = [q for q in candidates if q.endswith("?")]
+    questions = (interrogative or candidates)[:count]
+    if not questions:
+        print("[parallel] the topic split returned nothing usable.")
+    return questions
+
+
+def _relay(label: str, message: Any, emit: Any, chunks: list[str]) -> None:
+    """Forward one sub-researcher message to the run's emitter, labelled.
+
+    Concurrent workers interleave into a single log, so every line has to say who
+    produced it -- but ``on_message`` takes a message and nothing else, and both the CLI
+    and the web UI depend on that signature. So the label is folded into synthetic text
+    blocks rather than passed alongside.
+
+    Only tool calls and the final tally are relayed. A worker's prose is its memo, which
+    the lead reads in full and which would be unreadable interleaved N ways here; it is
+    collected into ``chunks`` instead.
+    """
+
+    def say(text: str) -> None:
+        emit(AssistantMessage(content=[TextBlock(text=text)], model=MODEL))
+
+    if isinstance(message, AssistantMessage):
+        for block in message.content:
+            if isinstance(block, TextBlock):
+                if block.text.strip():
+                    chunks.append(block.text)
+            elif isinstance(block, ToolUseBlock):
+                name = block.name.rsplit("__", 1)[-1]
+                say(f"`[{label}]` {name} {_summarize_tool_input(block.input, limit=110)}")
+    elif isinstance(message, ResultMessage):
+        if message.is_error:
+            say(f"`[{label}]` ended with an error: {message.subtype}")
+        else:
+            say(
+                f"`[{label}]` finished — ${message.total_cost_usd or 0.0:.2f}, "
+                f"{message.num_turns} turns"
+            )
+
+
+async def _run_one_subresearcher(
+    brief: ResearchBrief,
+    question: str,
+    index: int,
+    total: int,
+    max_turns: int,
+    max_budget_usd: float,
+    emit: Any,
+) -> tuple[str, "ResultMessage | None", "str | None"]:
+    """Research one question in its own session; return (memo, result, error).
+
+    Each worker is a separate ``ClaudeSDKClient`` with its own context window -- that is
+    the whole point of the fan-out. It shares the run's folder (so its PDFs land with
+    everyone else's) but shares no conversation.
+    """
+    label = f"sub {index}/{total}"
+    options = build_options(
+        tools_enabled=True,
+        autonomous=True,
+        subresearcher=True,
+        max_turns=max_turns,
+        max_budget_usd=max_budget_usd,
+    )
+
+    chunks: list[str] = []
+    result: ResultMessage | None = None
+    try:
+        async with ClaudeSDKClient(options=options) as client:
+            await client.query(brief.sub_brief(question, index, total))
+            async for message in client.receive_response():
+                _relay(label, message, emit, chunks)
+                if isinstance(message, ResultMessage):
+                    result = message
+    except Exception as exc:
+        return "", result, f"{type(exc).__name__}: {exc}"
+
+    memo = "\n\n".join(c.strip() for c in chunks if c.strip()).strip()
+    if len(memo) < MIN_MEMO_CHARS:
+        return memo, result, f"returned only {len(memo)} chars, treating as empty"
+    return memo, result, None
+
+
+async def _gather_subresearch(
+    brief: ResearchBrief,
+    questions: list[str],
+    workers: int,
+    max_turns: int,
+    max_budget_usd: float,
+    emit: Any,
+) -> tuple[str, list[ResultMessage], list[str]]:
+    """Run one sub-researcher per question, concurrently, and collect their memos.
+
+    Returns the memos joined into a single dossier for the lead's prompt, the workers'
+    ResultMessages (so their spend counts against the run's budget) and a list of
+    failures. A worker that crashes, refuses or comes back empty costs the run its
+    question, not the run itself -- the lead is told what is missing and can search for
+    it, which is exactly what it would have done without any fan-out at all.
+    """
+    total = len(questions)
+    per_worker_budget = max(
+        MIN_LEAD_BUDGET_USD, (max_budget_usd * SUBRESEARCH_BUDGET_SHARE) / total
+    )
+    sub_turns = min(SUBRESEARCHER_MAX_TURNS, max_turns)
+    semaphore = asyncio.Semaphore(workers)
+
+    print("-" * 80)
+    print(
+        f"[parallel] {total} sub-researchers, {workers} at a time, "
+        f"{sub_turns} turns and ${per_worker_budget:.2f} each"
+    )
+    for i, question in enumerate(questions, start=1):
+        print(f"  sub {i}/{total}: {question}")
+    print("-" * 80 + "\n")
+
+    async def guarded(index: int, question: str):
+        async with semaphore:
+            return await _run_one_subresearcher(
+                brief, question, index, total, sub_turns, per_worker_budget, emit
+            )
+
+    outcomes = await asyncio.gather(
+        *(guarded(i, q) for i, q in enumerate(questions, start=1)),
+        return_exceptions=True,
+    )
+
+    memos: list[str] = []
+    results: list[ResultMessage] = []
+    failures: list[str] = []
+    for index, (question, outcome) in enumerate(zip(questions, outcomes), start=1):
+        if isinstance(outcome, BaseException):
+            failures.append(f"sub {index}: {type(outcome).__name__}: {outcome}")
+            continue
+        memo, result, error = outcome
+        if result is not None:
+            results.append(result)
+        if error:
+            failures.append(f"sub {index} ({question[:70]}): {error}")
+            continue
+        memos.append(f"### Memo {index} of {total} — {question}\n\n{memo}")
+
+    spent = sum(r.total_cost_usd or 0.0 for r in results)
+    print(
+        f"\n[parallel] {len(memos)}/{total} memos returned, ${spent:.2f} spent"
+        + (f", {len(failures)} failed" if failures else "")
+    )
+    for failure in failures:
+        print(f"  [parallel] {failure}")
+
+    if failures and memos:
+        # The lead has to know the coverage is uneven, or it will present a partial
+        # answer with the same confidence as a complete one.
+        memos.append(
+            "### Coverage gaps\n\nThese questions came back with nothing usable, so no "
+            "sub-researcher covered them. Research them yourself before writing:\n"
+            + "\n".join(f"- {f}" for f in failures)
+        )
+
+    return "\n\n---\n\n".join(memos), results, failures
+
+
 async def run_autonomous_research(
     brief: ResearchBrief,
     max_turns: int = MAX_TURNS_AUTONOMOUS,
     max_budget_usd: float = MAX_BUDGET_USD,
     max_nudges: int = MAX_NUDGES,
     on_message: Any = None,
+    parallel: "bool | None" = None,
 ) -> RunResult:
     """Stage 4: hand over one fully-specified brief and let the agent work it alone.
 
@@ -1274,20 +1729,55 @@ async def run_autonomous_research(
 
     ``on_message`` receives every SDK message as it arrives; it defaults to printing,
     which is what the CLI wants, while the web UI passes its own renderer instead.
+
+    ``parallel`` selects stage 6: one sub-researcher per key question, run concurrently,
+    each returning a memo that is spliced into the lead's opening prompt. ``None`` -- the
+    default -- defers to the RESEARCH_PARALLEL environment variable, so the CLI and the
+    web UI both inherit the .env setting without either having to know about it. The
+    completion gate below is unchanged either way: whatever the fan-out did or failed to
+    do, the run is finished only when the lead has written the report file.
     """
     emit = on_message or print_message
+
+    use_parallel = parallel_enabled() if parallel is None else parallel
+    questions = list(brief.key_questions)
+    if use_parallel and not questions:
+        # The common case -- a bare topic from the CLI or the web form -- has nothing to
+        # divide. Split it first; the report needs an explicit question list regardless.
+        questions = await _decompose_topic(brief)
+        if questions:
+            brief.key_questions = questions
+    if use_parallel and len(questions) < MIN_QUESTIONS_FOR_PARALLEL:
+        print(
+            f"[parallel] fewer than {MIN_QUESTIONS_FOR_PARALLEL} questions to divide "
+            "-- running as a single agent."
+        )
+        use_parallel = False
+    workers = min(parallel_workers(), len(questions)) if use_parallel else 0
+
     print("#" * 80)
     print("AUTONOMOUS RESEARCH RUN")
     print("#" * 80)
     print(f"  topic  : {brief.topic}")
     print(f"  model  : {MODEL} (effort={EFFORT})")
     print(f"  limits : {max_turns} turns, ${max_budget_usd:.2f}")
+    print(
+        "  mode   : "
+        + (
+            f"parallel -- {len(questions)} sub-researchers, {workers} at a time"
+            if use_parallel
+            else "single agent"
+        )
+    )
     print(f"  folder : {brief.run_dir}")
     print("#" * 80 + "\n")
 
     started = time.monotonic()
     results: list[ResultMessage] = []
     failure: str | None = None
+    dossier = ""
+    sub_failures: list[str] = []
+    subresearchers = 0
 
     # Create the folder and record the brief up front, so a run that crashes or is
     # killed still leaves a visible, labelled folder rather than nothing at all.
@@ -1307,19 +1797,45 @@ async def run_autonomous_research(
         budget_usd=max_budget_usd,
         created_at=datetime.now().isoformat(timespec="seconds"),
         status="running",
-    )
-
-    options = build_options(
-        tools_enabled=True,
-        autonomous=True,
-        max_turns=max_turns,
-        max_budget_usd=max_budget_usd,
+        parallel=use_parallel,
     )
 
     try:
         with _run_scope(brief.run_dir):
+            # Fan out first when enabled. The memos come back as part of the lead's
+            # opening prompt rather than as a second turn, so the lead still receives
+            # one self-contained handover -- the property the whole brief design rests on.
+            if use_parallel:
+                subresearchers = len(questions)
+                dossier, sub_results, sub_failures = await _gather_subresearch(
+                    brief, questions, workers, max_turns, max_budget_usd, emit
+                )
+                results.extend(sub_results)
+                _write_run_meta(
+                    brief.run_dir,
+                    subresearchers=subresearchers,
+                    subresearcher_cost_usd=round(
+                        sum(r.total_cost_usd or 0.0 for r in sub_results), 4
+                    ),
+                    subresearcher_failures=sub_failures,
+                )
+
+            # Whatever the sub-researchers did not spend goes to the lead. One expression
+            # covers both modes: with no fan-out `results` is empty and the lead simply
+            # gets the whole budget, and a fan-out phase that failed cheaply does not
+            # leave the lead unable to do the work itself.
+            lead_budget = max(
+                MIN_LEAD_BUDGET_USD,
+                max_budget_usd - sum(r.total_cost_usd or 0.0 for r in results),
+            )
+            options = build_options(
+                tools_enabled=True,
+                autonomous=True,
+                max_turns=max_turns,
+                max_budget_usd=lead_budget,
+            )
             async with ClaudeSDKClient(options=options) as client:
-                await client.query(brief.render())
+                await client.query(brief.render(dossier=dossier))
                 result = await _drain(client, emit)
                 if result:
                     results.append(result)
@@ -1384,7 +1900,14 @@ async def run_autonomous_research(
         papers=len(brief.papers()),
         finished_at=datetime.now().isoformat(timespec="seconds"),
     )
-    _print_run_summary(brief, results, elapsed, max_budget_usd)
+    _print_run_summary(
+        brief,
+        results,
+        elapsed,
+        max_budget_usd,
+        subresearchers=subresearchers,
+        sub_failures=sub_failures,
+    )
     return outcome
 
 
@@ -1439,11 +1962,22 @@ async def main() -> None:
         default=MAX_BUDGET_USD,
         help=f"Hard spend cap in USD (default {MAX_BUDGET_USD:.2f}).",
     )
+    parser.add_argument(
+        "--parallel",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Research the key questions with parallel sub-researchers. Overrides "
+        f"{PARALLEL_ENV_VAR} in .env for this run; omit to use whatever .env says "
+        f"(currently {'on' if parallel_enabled() else 'off'}).",
+    )
     args = parser.parse_args()
 
     brief = _build_brief_from_args(args)
     outcome = await run_autonomous_research(
-        brief, max_turns=args.max_turns, max_budget_usd=args.budget
+        brief,
+        max_turns=args.max_turns,
+        max_budget_usd=args.budget,
+        parallel=args.parallel,
     )
     sys.exit(0 if outcome else 1)
 
