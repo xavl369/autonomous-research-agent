@@ -142,7 +142,7 @@ Four custom tools, all on one in-process MCP server. The built-in Claude Code to
 
 - **`web_search`** — Tavily, with results ranked by a credibility heuristic (journals, preprint servers, `.edu`/`.gov`) and PDF links surfaced separately
 - **`web_extract`** — pulls a source's full text, so arguments rest on documents rather than search snippets
-- **`download_pdfs`** — archives sources, validating magic bytes because paywalls return HTML with a `200`
+- **`download_pdfs`** — archives sources, validating magic bytes because paywalls return HTML with a `200`. It connects only to public internet addresses, checked again on every redirect, so a malicious page cannot point it at your local network
 - **`save_report`** — the only delivery channel; filenames are treated as untrusted input
 
 ### Why it actually finishes

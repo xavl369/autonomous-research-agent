@@ -13,6 +13,8 @@ from claude_agent_sdk import tool
 from ..config import DOWNLOAD_CONCURRENCY, DOWNLOAD_HEADERS, MAX_PDF_BYTES
 from ..provenance import Tier
 from ..workspace import active_workspace
+from .network import PublicOnlyTransport
+
 
 def _filename_for(url: str) -> str:
     """Build a safe, collision-resistant ``papers/`` filename from a URL."""
@@ -104,7 +106,10 @@ async def download_pdfs(args: dict) -> dict:
     semaphore = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
 
     async with httpx.AsyncClient(
-        follow_redirects=True, timeout=60.0, headers=DOWNLOAD_HEADERS
+        transport=PublicOnlyTransport(),
+        follow_redirects=True,
+        timeout=60.0,
+        headers=DOWNLOAD_HEADERS,
     ) as client:
 
         async def guarded(url: str) -> str:
