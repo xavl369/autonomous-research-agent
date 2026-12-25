@@ -51,6 +51,7 @@ STATUS_BADGES = {
 
 
 SINGLE, MULTIPLE = "Single agent", "Multiple agents"
+SAME_MODEL = "Same as the main model"
 
 
 # --- state ------------------------------------------------------------------------
@@ -95,6 +96,14 @@ def pretty_date(raw: str) -> str:
     if not raw:
         return "unknown date"
     return raw.replace("T", " ")[:16]
+
+
+def models_used(meta: dict) -> str:
+    """The run's model, and the sub-researchers' too when theirs was different."""
+    main, worker = meta.get("model"), meta.get("worker_model")
+    if worker and worker != main:
+        return f"{agent.model_label(main)} + {agent.model_label(worker)}"
+    return agent.model_label(main)
 
 
 # --- sidebar: the Claude account ---------------------------------------------------
@@ -224,12 +233,27 @@ def render_run_settings() -> dict:
                 "times as much of your allowance."
             ),
         )
-        workers = None
+        workers = worker_model = None
         if mode == MULTIPLE:
             workers = st.slider(
                 "How many at once", 1, agent.MAX_PARALLEL_WORKERS, agent.parallel_workers()
             )
-    return {"model": model, "parallel": mode == MULTIPLE, "workers": workers}
+            choices = [SAME_MODEL, *ids]
+            worker_model = st.selectbox(
+                "Model for the sub-researchers",
+                choices,
+                index=choices.index(agent.default_worker_model() or SAME_MODEL),
+                format_func=agent.model_label,
+                help="They do the searching and reading. The main model writes the report.",
+            )
+            # Spelled out, because leaving it empty would mean "whatever .env says".
+            worker_model = model if worker_model == SAME_MODEL else worker_model
+    return {
+        "model": model,
+        "parallel": mode == MULTIPLE,
+        "workers": workers,
+        "worker_model": worker_model,
+    }
 
 
 def render_new_run_form(settings: dict, can_start: bool) -> None:
@@ -457,6 +481,7 @@ def execute_pending_run(spec: dict) -> None:
                     model=spec["model"],
                     parallel=spec["parallel"],
                     workers=spec["workers"],
+                    worker_model=spec["worker_model"],
                 )
             )
         except Exception as exc:  # surfaced in the UI rather than only in the terminal
@@ -513,7 +538,7 @@ def render_report_view(run: dict) -> None:
     label, icon, color = STATUS_BADGES.get(run["status"], ("Unknown", ":material/help:", "gray"))
     with st.container(horizontal=True, vertical_alignment="center"):
         st.badge(label, icon=icon, color=color)
-        details = [pretty_date(run["created_at"]), agent.model_label(meta.get("model"))]
+        details = [pretty_date(run["created_at"]), models_used(meta)]
         # Runs made before the mode was recorded have no "parallel" entry.
         if meta.get("parallel") is not None:
             details.append(MULTIPLE if meta["parallel"] else SINGLE)

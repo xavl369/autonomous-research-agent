@@ -6,8 +6,8 @@ prompted, so that is the piece behind an interface: a strategy returns a ``Dossi
 the runner does not know or care which one produced it.
 
 That is what turned ``if use_parallel:`` inside the runner into a choice made once, at the
-edge, and it is why a third approach (a cheaper model for the workers, say) would be a new
-class rather than another branch in the middle of the run function.
+edge, and it is why a third approach would be a new class rather than another branch in the
+middle of the run function.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from ..config import (
     MODEL,
     SUBRESEARCH_BUDGET_SHARE,
     SUBRESEARCHER_MAX_TURNS,
+    model_label,
 )
 from ..messaging import MessageSink, SubresearcherSink
 from ..profiles import SUBRESEARCHER
@@ -88,6 +89,7 @@ class ParallelStrategy:
         model: str = MODEL,
     ) -> None:
         self.questions = questions
+        #: What the sub-researchers run on. The lead may be on another model.
         self.model = model
         #: Concurrency cap -- how many run at once, not how many there are.
         self.workers = workers
@@ -101,7 +103,7 @@ class ParallelStrategy:
     def describe(self) -> str:
         return (
             f"parallel -- {len(self.questions)} sub-researchers, "
-            f"{self.workers} at a time"
+            f"{self.workers} at a time, on {model_label(self.model)}"
         )
 
     async def _one(

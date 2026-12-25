@@ -17,7 +17,8 @@ SIGNED_IN = AccountStatus(True, method="claude.ai", plan="team", email="a@b.c")
 @pytest.fixture
 def page(tmp_path, monkeypatch):
     """Open the page with a given account; ``runs`` collects what the agent was asked."""
-    for name in (agent.PARALLEL_ENV_VAR, agent.PARALLEL_WORKERS_ENV_VAR, agent.MODEL_ENV_VAR):
+    for name in (agent.PARALLEL_ENV_VAR, agent.PARALLEL_WORKERS_ENV_VAR, agent.MODEL_ENV_VAR,
+                 agent.WORKER_MODEL_ENV_VAR):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("TAVILY_API_KEY", "test")
     monkeypatch.setattr("research_agent.workspace.RUNS_DIR", tmp_path)
@@ -71,6 +72,28 @@ def test_the_choices_reach_the_agent(page):
     assert brief.topic == "congestion pricing"
     assert (kwargs["model"], kwargs["parallel"], kwargs["workers"]) == (
         "claude-sonnet-5-6", True, 5)
+
+
+@pytest.mark.parametrize("env,pick,expected", [
+    ("", None, "claude-opus-5"),
+    ("claude-haiku-5-5", None, "claude-haiku-5-5"),
+    ("", "Sonnet 5.6", "claude-sonnet-5-6"),
+    # Choosing "same" has to win over .env, not fall back to it.
+    ("claude-haiku-5-5", "Same as the main model", "claude-opus-5"),
+])
+def test_the_sub_researchers_can_have_their_own_model(page, monkeypatch, env, pick, expected):
+    monkeypatch.setenv(agent.WORKER_MODEL_ENV_VAR, env)
+    at = page()
+    label = "Model for the sub-researchers"
+    assert widget(at, "selectbox", label) is None, "only matters with several agents"
+    at.sidebar.button_group[0].set_value("Multiple agents").run()
+    if pick:
+        box = widget(at, "selectbox", label)
+        box.select_index(box.options.index(pick)).run()
+    widget(at, "text_area", "Topic").input("x")
+    button(at, "Start research").click().run()
+    (_, kwargs), = page.runs
+    assert (kwargs["model"], kwargs["worker_model"]) == ("claude-opus-5", expected)
 
 
 def test_a_single_agent_is_the_default(page):

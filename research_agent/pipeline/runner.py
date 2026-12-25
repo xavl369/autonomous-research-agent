@@ -31,6 +31,7 @@ from ..config import (
     model_label,
     parallel_enabled,
     resolve_model,
+    resolve_worker_model,
     resolve_workers,
 )
 from ..messaging import drain, resolve_sink, session_cost
@@ -78,13 +79,15 @@ async def choose_strategy(
     max_turns: int,
     max_budget_usd: float,
     model: str,
+    worker_model: str | None = None,
     workers: int | None = None,
 ) -> tuple[ResearchStrategy, float]:
     """Pick how this run will gather evidence, and say so if it cannot fan out.
 
     ``parallel=None`` defers to RESEARCH_PARALLEL, so neither the CLI nor the web UI has
     to know the variable exists; ``workers=None`` likewise defers to
-    RESEARCH_PARALLEL_WORKERS. Also returns what choosing cost, because splitting a bare
+    RESEARCH_PARALLEL_WORKERS. ``worker_model`` is what the sub-researchers run on, when it
+    is not ``model``; splitting the topic stays on ``model``. Also returns what choosing cost, because splitting a bare
     topic into questions is a paid call.
     """
     if not (parallel_enabled() if parallel is None else parallel):
@@ -112,7 +115,7 @@ async def choose_strategy(
         workers=min(resolve_workers(workers), len(questions)),
         max_turns=max_turns,
         budget_usd=max_budget_usd,
-        model=model,
+        model=worker_model or model,
     )
     return strategy, split_cost
 
@@ -161,16 +164,19 @@ async def run_autonomous_research(
     parallel: bool | None = None,
     model: str | None = None,
     workers: int | None = None,
+    worker_model: str | None = None,
 ) -> RunResult:
     """Research ``brief`` end to end and return what actually happened.
 
     ``on_message`` receives every SDK message as it arrives; it defaults to printing,
     which is what the CLI wants, while the web UI passes its own renderer instead.
 
-    ``model`` applies to every session of the run -- topic split, sub-researchers and lead.
-    ``model``, ``parallel`` and ``workers`` all take their .env setting when left as None.
+    ``model`` applies to every session of the run, except that ``worker_model`` may put the
+    sub-researchers on a different one. ``model``, ``worker_model``, ``parallel`` and
+    ``workers`` all take their .env setting when left as None.
     """
     model = resolve_model(model)
+    worker_model = resolve_worker_model(worker_model, model)
     sink = resolve_sink(on_message)
     strategy, split_cost = await choose_strategy(
         brief,
@@ -178,6 +184,7 @@ async def run_autonomous_research(
         max_turns=max_turns,
         max_budget_usd=max_budget_usd,
         model=model,
+        worker_model=worker_model,
         workers=workers,
     )
     _print_header(brief, strategy, max_turns, max_budget_usd, model)
@@ -212,6 +219,7 @@ async def run_autonomous_research(
         status="running",
         parallel=isinstance(strategy, ParallelStrategy),
         workers=strategy.workers if isinstance(strategy, ParallelStrategy) else None,
+        worker_model=strategy.model if isinstance(strategy, ParallelStrategy) else None,
     )
 
     workspace = RunWorkspace(brief.run_dir)

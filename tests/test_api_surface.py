@@ -21,6 +21,7 @@ PUBLIC = [
     "audit_citations", "CitationAudit",
     "parallel_enabled", "parallel_workers",
     "MODELS", "MODEL_ENV_VAR", "MAX_PARALLEL_WORKERS", "default_model", "model_label",
+    "WORKER_MODEL_ENV_VAR", "default_worker_model",
     "account",
     "MODEL", "EFFORT", "MAX_TURNS_AUTONOMOUS", "MAX_BUDGET_USD", "MAX_NUDGES",
     "MIN_REPORT_CHARS", "PARALLEL_ENV_VAR", "PARALLEL_WORKERS_ENV_VAR",

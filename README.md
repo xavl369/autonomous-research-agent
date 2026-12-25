@@ -64,7 +64,8 @@ python -m research_agent "topic" --question "..." --question "..." --min-sources
 | `--budget` | 5.00 | Spend cap in USD — see the caveat below |
 | `--parallel` / `--no-parallel` | from `.env` | Fan out across sub-researchers |
 | `--workers` | from `.env` | How many sub-researchers run at once (1–6) |
-| `--model` | from `.env` | Model for every agent in the run |
+| `--model` | from `.env` | Model for the run |
+| `--worker-model` | from `.env` | Model for the sub-researchers of a parallel run |
 
 It exits `0` when the report was written and `1` when it wasn't, so runs can be scripted.
 
@@ -90,7 +91,7 @@ The sidebar also has:
 - **Account** — who the agent runs as, with sign in and sign out. The login is Claude Code's own, so signing out here signs out VS Code and the terminal too. Shown only when the page is opened on the machine running the app. Anthropic does not allow products offered to other people to use claude.ai login without approval; serve anyone but yourself with an API key.
 - **Runs** — every run on disk. **Delete run**, inside each one, removes its folder permanently after asking.
 - **Model** — Opus 5 (default), Opus 5.6, Opus 5.5, Sonnet 5.6 or Haiku 5.5.
-- **Agents** — single or multiple, and how many at once.
+- **Agents** — single or multiple, how many at once, and which model the sub-researchers use.
 
 ## Configuration
 
@@ -102,6 +103,7 @@ The sidebar also has:
 | `RESEARCH_PARALLEL` | `false` | Turn on parallel sub-researchers |
 | `RESEARCH_PARALLEL_WORKERS` | `3` | How many run at once (1–6) |
 | `RESEARCH_MODEL` | `claude-opus-5` | Model used when none is picked |
+| `RESEARCH_WORKER_MODEL` | same as the run | Model for the sub-researchers |
 
 `.env` is gitignored because it holds a real key. `.env.example` documents the shape.
 
@@ -113,7 +115,7 @@ The point is **context** as much as speed. The lead never sees the pages a sub-r
 
 Enable it in `.env`, per run with `--parallel`, or with the **Agents** switch in the web UI.
 
-**It costs roughly (workers + 1) times as much.** Budget accordingly.
+**It costs several times as much**, because every question gets an agent of its own. Budget accordingly. Putting the sub-researchers on a cheaper model (`--worker-model claude-sonnet-5-6`, or in the web UI) lowers that, while the main model still splits the topic and writes the report.
 
 ## Cost, and what the numbers mean
 

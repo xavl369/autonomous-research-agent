@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parent.parent
 # The default model, and the one the prompts were tuned against.
 MODEL = "claude-opus-5"
 MODEL_ENV_VAR = "RESEARCH_MODEL"
+# The model for sub-researchers alone. Unset means the same one as the rest of the run.
+WORKER_MODEL_ENV_VAR = "RESEARCH_WORKER_MODEL"
 
 
 @dataclass(frozen=True)
@@ -105,6 +107,12 @@ def default_model() -> str:
     return raw if raw in {m.id for m in MODELS} else MODEL
 
 
+def default_worker_model() -> str | None:
+    """RESEARCH_WORKER_MODEL, or ``None`` for "the same model as the rest of the run"."""
+    raw = (os.getenv(WORKER_MODEL_ENV_VAR) or "").strip()
+    return raw if raw in {m.id for m in MODELS} else None
+
+
 def resolve_model(model: str | None) -> str:
     """An explicitly chosen model, checked against the list; ``None`` takes the default.
 
@@ -118,6 +126,11 @@ def resolve_model(model: str | None) -> str:
             f"unknown model {model!r}; choose one of " + ", ".join(m.id for m in MODELS)
         )
     return model
+
+
+def resolve_worker_model(worker_model: str | None, model: str) -> str:
+    """The sub-researchers' model: the one asked for, else .env's, else the run's own."""
+    return resolve_model(worker_model or default_worker_model() or model)
 
 
 def model_label(model: str | None) -> str:

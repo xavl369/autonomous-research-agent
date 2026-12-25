@@ -53,7 +53,8 @@ class FakeClient:
 @pytest.fixture
 def brief(tmp_path, monkeypatch):
     monkeypatch.setattr("research_agent.briefs.RUNS_DIR", tmp_path)
-    for name in (config.PARALLEL_ENV_VAR, config.PARALLEL_WORKERS_ENV_VAR, config.MODEL_ENV_VAR):
+    for name in (config.PARALLEL_ENV_VAR, config.PARALLEL_WORKERS_ENV_VAR, config.MODEL_ENV_VAR,
+                 config.WORKER_MODEL_ENV_VAR):
         monkeypatch.delenv(name, raising=False)
     return ResearchBrief(topic="x", run_id="r")
 
@@ -163,6 +164,34 @@ async def test_the_chosen_model_reaches_every_session(brief, monkeypatch):
         "claude-sonnet-5-6", True, 2)
 
 
+@pytest.mark.parametrize("asked,env,expected", [
+    ("claude-sonnet-5-6", "", "claude-sonnet-5-6"),
+    (None, "claude-haiku-5-5", "claude-haiku-5-5"),
+    ("claude-sonnet-5-6", "claude-haiku-5-5", "claude-sonnet-5-6"),
+    (None, "", "claude-opus-5-6"),
+    (None, "claude-imaginary-9", "claude-opus-5-6"),
+])
+async def test_only_the_sub_researchers_use_the_worker_model(
+    brief, monkeypatch, asked, env, expected
+):
+    monkeypatch.setenv(config.WORKER_MODEL_ENV_VAR, env)
+    split_on = []
+
+    async def split(brief, *, model):
+        split_on.append(model)
+        return TopicSplit(["Q one?", "Q two?"], cost_usd=0.10)
+
+    monkeypatch.setattr(runner, "decompose_topic", split)
+    memo = AssistantMessage(content=[TextBlock(text="memo " * 200)], model="m")
+    workers = scripted(monkeypatch, strategies, [[memo, result(0.1)]])
+    lead = scripted(monkeypatch, runner, [[writes(brief), result(0.1)]])
+    await run(brief, parallel=True, model="claude-opus-5-6", worker_model=asked)
+
+    assert {c.options.model for c in workers.opened} == {expected}
+    assert split_on + [c.options.model for c in lead.opened] == ["claude-opus-5-6"] * 2
+    assert (meta(brief)["model"], meta(brief)["worker_model"]) == ("claude-opus-5-6", expected)
+
+
 async def test_a_single_agent_run_is_recorded_as_one(brief, monkeypatch):
     scripted(monkeypatch, runner, [[writes(brief), result(0.1)]])
     await run(brief, parallel=False)
@@ -172,6 +201,8 @@ async def test_a_single_agent_run_is_recorded_as_one(brief, monkeypatch):
 async def test_an_unknown_model_is_refused_before_anything_is_created(brief):
     with pytest.raises(ValueError, match="unknown model"):
         await run(brief, model="claude-imaginary-9")
+    with pytest.raises(ValueError, match="unknown model"):
+        await run(brief, worker_model="claude-imaginary-9")
     assert not brief.run_dir.exists()
 
 

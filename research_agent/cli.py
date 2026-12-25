@@ -17,6 +17,7 @@ from .config import (
     MODELS,
     PARALLEL_ENV_VAR,
     PARALLEL_WORKERS_ENV_VAR,
+    WORKER_MODEL_ENV_VAR,
     default_model,
     parallel_enabled,
     parallel_workers,
@@ -80,7 +81,7 @@ async def main() -> None:
         "--model",
         choices=[m.id for m in MODELS],
         default=None,
-        help=f"Model for every agent in the run. Overrides {MODEL_ENV_VAR} in .env "
+        help=f"Model for the run. Overrides {MODEL_ENV_VAR} in .env "
         f"(currently {default_model()}).",
     )
     parser.add_argument(
@@ -99,6 +100,13 @@ async def main() -> None:
         f"{PARALLEL_WORKERS_ENV_VAR} in .env (currently {parallel_workers()}); only "
         "matters for a parallel run.",
     )
+    parser.add_argument(
+        "--worker-model",
+        choices=[m.id for m in MODELS],
+        default=None,
+        help="Model for the sub-researchers of a parallel run. Overrides "
+        f"{WORKER_MODEL_ENV_VAR} in .env; without either, they use the run's own model.",
+    )
     args = parser.parse_args()
 
     brief = build_brief_from_args(args)
@@ -109,5 +117,6 @@ async def main() -> None:
         parallel=args.parallel,
         model=args.model,
         workers=args.workers,
+        worker_model=args.worker_model,
     )
     sys.exit(0 if outcome else 1)
