@@ -5,6 +5,8 @@ from typing import Any
 
 from claude_agent_sdk import tool
 
+from ..provenance import Tier, extract_urls
+from ..workspace import active_workspace
 from .tavily_client import _get_tavily_client
 
 # These caps protect the context window, and they are not optional: an early version
@@ -77,6 +79,7 @@ async def web_extract(args: dict) -> dict:
         max(MIN_EXTRACT_CHARS, MAX_EXTRACT_TOTAL_CHARS // max(1, len(extracted))),
     )
 
+    workspace = active_workspace()
     sections: list[str] = []
     spent = 0
     for result in extracted:
@@ -86,6 +89,10 @@ async def web_extract(args: dict) -> dict:
         if truncated:
             text = text[:allowance]
         spent += len(text)
+        if text:
+            # Recorded from the clipped text, because that is what the agent actually saw.
+            workspace.record_sources([result.get("url")], Tier.READ)
+            workspace.record_sources(extract_urls(text), Tier.MENTIONED)
         note = (
             f" -- TRUNCATED at {allowance} chars; extract this URL on its own "
             "if you need more of it"

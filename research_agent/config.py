@@ -26,6 +26,10 @@ MAX_BUDGET_USD = 5.00
 MAX_NUDGES = 2
 # A report shorter than this is treated as a stub, not a deliverable.
 MIN_REPORT_CHARS = 1500
+# How many times the gate may send the agent back to repair citations that trace to nothing
+# it retrieved. One: a repair rewrites the whole report, and a second attempt at the same
+# links rarely does better than the first. Advisory either way -- see pipeline/gate.py.
+MAX_CITATION_NUDGES = 1
 
 # --- Stage 6: parallel sub-researchers, off unless the environment turns them on ------
 # One sub-researcher per key question, all running concurrently in their own sessions,
@@ -90,6 +94,8 @@ def parallel_workers() -> int:
 # 1-3, which have no run of their own.
 RUNS_DIR = ROOT / "runs"
 RUN_META_FILENAME = "run.json"
+# Every URL the tools showed the agent, and how close it got to each (see provenance).
+SOURCES_FILENAME = "sources.json"
 PAPERS_DIR = ROOT / "papers"
 REPORTS_DIR = ROOT / "reports"
 

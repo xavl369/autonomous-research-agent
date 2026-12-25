@@ -14,6 +14,7 @@ python -m research_agent "how noise-cancelling headphones work" \
 runs/how-noise-cancelling-headphones-work-20260820-232909/
 ├── report.md          # cited, ~3,700 words
 ├── run.json           # the brief, the cost, the outcome
+├── sources.json       # every URL the agent retrieved, and how closely
 └── papers/            # 10 archived PDFs
 ```
 
@@ -126,6 +127,10 @@ Four custom tools, all on one in-process MCP server. The built-in Claude Code to
 2. **The output path is chosen by code, not the model.** So "is it done?" is a file check — objective, needing no second model to judge it.
 3. **A completion gate.** After each turn the code checks for the report and, if it is missing, re-prompts in the same session. This catches the characteristic autonomous failure: ending a turn on "next I'll write the report".
 
+### Citations are checked against what was retrieved
+
+Every URL the tools show the agent is recorded. Once the report exists, each link in it is traced back to that record — matched on DOI, PMC, PubMed and arXiv ids as well as the address, so the same paper under two hosts still counts. Links that trace to nothing get one repair prompt; any that remain are flagged as `UNTRACED` in the run summary and as a warning under the web UI's **Citations** metric. The check is advisory: it never fails a run, because a real URL the model remembered can still be untraced.
+
 ## Repository layout
 
 ```
@@ -134,6 +139,7 @@ research_agent/
 ├── prompts.py        every system prompt
 ├── briefs.py         ResearchBrief — the whole task, specified up front
 ├── workspace.py      where artefacts land, and the run.json bookkeeping
+├── provenance.py     tracing the report's citations back to what was retrieved
 ├── messaging.py      how messages reach a watcher (sinks)
 ├── profiles.py       one profile per role the agent can play
 ├── legacy.py         stages 1–3, kept as baselines

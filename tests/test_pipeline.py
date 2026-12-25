@@ -18,6 +18,7 @@ from research_agent.pipeline.decompose import parse_questions
 from research_agent.pipeline.gate import CompletionGate
 from research_agent.pipeline.strategies import Dossier, ParallelStrategy, SoloStrategy
 from research_agent.pipeline.summary import RunSummary
+from research_agent.provenance import CitationAudit, SourceLedger, Tier
 
 
 # --- profiles ----------------------------------------------------------------------
@@ -195,6 +196,87 @@ def test_the_nudge_names_the_exact_file(tmp_path, monkeypatch):
     assert b.report_filename in CompletionGate(b, max_budget_usd=5.0).nudge_prompt()
 
 
+def test_the_gate_counts_its_own_nudges(tmp_path, monkeypatch):
+    """The runner's loop is only a backstop; the cap on nudging lives here."""
+    monkeypatch.setattr("research_agent.briefs.RUNS_DIR", tmp_path)
+    gate = CompletionGate(ResearchBrief(topic="x", run_id="r"), max_nudges=2,
+                          max_budget_usd=5.0)
+    decisions = [gate.decide(FakeResult(), spent=0.1) for _ in range(3)]
+    assert [d.should_nudge for d in decisions] == [True, True, False]
+    assert decisions[0].prompt == gate.nudge_prompt()
+    assert "after 2 nudge(s)" in decisions[2].reason
+
+
+# --- citation provenance at the gate -----------------------------------------------
+
+RETRIEVED = "https://pmc.ncbi.nlm.nih.gov/articles/PMC8382266"
+MADE_UP = "https://journal.example/made-up-study-2025"
+
+
+def _report_citing(brief, *urls):
+    brief.run_dir.mkdir(parents=True, exist_ok=True)
+    citations = "\n".join(f"- [source]({url})" for url in urls)
+    brief.report_path.write_text("Findings. " * 200 + "\n" + citations, encoding="utf-8")
+
+
+def _gate_over(brief, **kwargs):
+    ledger = SourceLedger()
+    ledger.record([RETRIEVED], Tier.READ)
+    return CompletionGate(brief, max_budget_usd=5.0, sources=ledger, **kwargs)
+
+
+def test_a_citation_nothing_retrieved_gets_a_repair_nudge(tmp_path, monkeypatch):
+    monkeypatch.setattr("research_agent.briefs.RUNS_DIR", tmp_path)
+    b = ResearchBrief(topic="x", run_id="r")
+    _report_citing(b, RETRIEVED, MADE_UP)
+    decision = _gate_over(b).decide(FakeResult(), spent=0.5)
+    assert decision.should_nudge is True
+    assert MADE_UP in decision.prompt and RETRIEVED not in decision.prompt
+    assert b.report_filename in decision.prompt
+
+
+def test_the_repair_is_tried_once_then_flagged_not_forced(tmp_path, monkeypatch):
+    """Advisory: an untraced citation never un-achieves a written report."""
+    monkeypatch.setattr("research_agent.briefs.RUNS_DIR", tmp_path)
+    b = ResearchBrief(topic="x", run_id="r")
+    _report_citing(b, MADE_UP)
+    gate = _gate_over(b)
+    first, second = gate.decide(FakeResult(), 0.5), gate.decide(FakeResult(), 0.9)
+    assert first.should_nudge is True and second.should_nudge is False
+    assert "not blocking" in second.reason
+    assert gate.satisfied() is True
+
+
+@pytest.mark.parametrize("stop_reason,spent", [("refusal", 0.5), (None, 5.0)])
+def test_no_repair_after_a_refusal_or_once_the_budget_is_spent(
+    tmp_path, monkeypatch, stop_reason, spent
+):
+    monkeypatch.setattr("research_agent.briefs.RUNS_DIR", tmp_path)
+    b = ResearchBrief(topic="x", run_id="r")
+    _report_citing(b, MADE_UP)
+    decision = _gate_over(b).decide(FakeResult(stop_reason=stop_reason), spent=spent)
+    assert decision.should_nudge is False and "untraced" in decision.reason
+
+
+def test_a_fully_traced_report_ends_the_run_quietly(tmp_path, monkeypatch):
+    monkeypatch.setattr("research_agent.briefs.RUNS_DIR", tmp_path)
+    b = ResearchBrief(topic="x", run_id="r")
+    _report_citing(b, RETRIEVED)
+    gate = _gate_over(b)
+    decision = gate.decide(FakeResult(), spent=0.5)
+    assert decision.should_nudge is False and decision.reason is None
+    assert gate.audit().verified
+
+
+def test_without_a_ledger_the_gate_checks_only_the_file(tmp_path, monkeypatch):
+    monkeypatch.setattr("research_agent.briefs.RUNS_DIR", tmp_path)
+    b = ResearchBrief(topic="x", run_id="r")
+    _report_citing(b, MADE_UP)
+    gate = CompletionGate(b, max_budget_usd=5.0)
+    assert gate.decide(FakeResult(), spent=0.5).should_nudge is False
+    assert gate.audit() is None
+
+
 # --- message relaying --------------------------------------------------------------
 
 def test_worker_prose_is_kept_for_the_lead_not_echoed():
@@ -324,6 +406,21 @@ def test_the_summary_counts_returned_memos():
     rendered = RunSummary(brief=b, results=[], elapsed_s=1.0, budget_usd=5.0,
                           subresearchers=3, sub_failures=["sub 2: boom"]).render()
     assert "2/3 returned a memo" in rendered and "(1 failed)" in rendered
+
+
+def test_the_summary_shouts_about_untraced_citations():
+    b = ResearchBrief(topic="x", run_id="r")
+    audit = CitationAudit(cited=3, read=1, found=1, untraced=[MADE_UP])
+    rendered = RunSummary(brief=b, results=[], elapsed_s=1.0, audit=audit).render()
+    assert "3 cited -- 1 read, 1 from search, 0 mentioned, 1 UNTRACED" in rendered
+    assert f"untraced: {MADE_UP}" in rendered
+
+
+def test_a_fully_traced_report_does_not_shout():
+    b = ResearchBrief(topic="x", run_id="r")
+    audit = CitationAudit(cited=2, read=2)
+    rendered = RunSummary(brief=b, results=[], elapsed_s=1.0, audit=audit).render()
+    assert "0 untraced" in rendered and "UNTRACED" not in rendered
 
 
 # --- decomposition parsing ---------------------------------------------------------

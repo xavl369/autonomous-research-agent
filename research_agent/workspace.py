@@ -16,9 +16,10 @@ from __future__ import annotations
 import json
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 from .config import PAPERS_DIR, REPORTS_DIR, RUN_META_FILENAME, RUNS_DIR
+from .provenance import SourceLedger, Tier
 
 
 class Workspace:
@@ -31,6 +32,9 @@ class Workspace:
     @property
     def reports_dir(self) -> Path:
         raise NotImplementedError
+
+    def record_sources(self, urls: Iterable[str | None], tier: Tier) -> None:
+        """Note URLs a tool showed the agent. Only a run keeps them -- see RunWorkspace."""
 
 
 class LegacyWorkspace(Workspace):
@@ -54,6 +58,9 @@ class RunWorkspace(Workspace):
 
     def __init__(self, root: Path) -> None:
         self.root = root
+        # Every URL the tools handed the agent during this run, so the report's citations
+        # can be traced back to something actually retrieved (see provenance).
+        self.sources = SourceLedger()
 
     @property
     def papers_dir(self) -> Path:
@@ -62,6 +69,9 @@ class RunWorkspace(Workspace):
     @property
     def reports_dir(self) -> Path:
         return self.root
+
+    def record_sources(self, urls: Iterable[str | None], tier: Tier) -> None:
+        self.sources.record(urls, tier)
 
     def __repr__(self) -> str:  # shows up in test failures and debugging
         return f"RunWorkspace({self.root.name!r})"

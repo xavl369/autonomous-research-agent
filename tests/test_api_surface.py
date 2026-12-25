@@ -18,6 +18,7 @@ PUBLIC = [
     "ResearchBrief", "EXAMPLE_BRIEF", "RunResult",
     "run_autonomous_research", "ask", "run_conversation", "run_research",
     "list_runs", "load_run_meta", "print_message", "build_options",
+    "audit_citations", "CitationAudit",
     "parallel_enabled", "parallel_workers",
     "MODEL", "EFFORT", "MAX_TURNS_AUTONOMOUS", "MAX_BUDGET_USD", "MAX_NUDGES",
     "MIN_REPORT_CHARS", "PARALLEL_ENV_VAR", "PARALLEL_WORKERS_ENV_VAR",
@@ -37,6 +38,7 @@ OWNED = {
         "DOWNLOAD_CONCURRENCY", "DOWNLOAD_HEADERS", "MAX_PARALLEL_WORKERS", "MAX_PDF_BYTES",
         "MIN_LEAD_BUDGET_USD", "MIN_MEMO_CHARS", "MIN_QUESTIONS_FOR_PARALLEL",
         "RUN_META_FILENAME", "SUBRESEARCHER_MAX_TURNS", "SUBRESEARCH_BUDGET_SHARE",
+        "MAX_CITATION_NUDGES", "SOURCES_FILENAME",
     ],
     "research_agent.prompts": ["DECOMPOSE_SYSTEM_PROMPT"],
     "research_agent.tools.credibility": ["CREDIBLE_DOMAINS", "CREDIBLE_SUFFIXES"],
@@ -73,7 +75,8 @@ def test_dunder_all_has_no_dangling_names():
 
 @pytest.mark.parametrize(
     "module",
-    ["config", "prompts", "briefs", "workspace", "messaging", "profiles", "legacy",
+    ["config", "prompts", "briefs", "workspace", "provenance", "messaging", "profiles",
+     "legacy",
      "cli", "tools", "tools.credibility", "tools.search", "tools.extract",
      "tools.downloads", "tools.reports", "pipeline", "pipeline.gate",
      "pipeline.summary", "pipeline.strategies", "pipeline.decompose", "pipeline.runner"],

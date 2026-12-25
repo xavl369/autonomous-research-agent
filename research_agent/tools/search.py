@@ -5,6 +5,8 @@ from typing import Any
 
 from claude_agent_sdk import tool
 
+from ..provenance import Tier, extract_urls
+from ..workspace import active_workspace
 from .credibility import CREDIBLE_DOMAINS, _is_credible, _pdf_url_for
 from .tavily_client import _get_tavily_client
 
@@ -99,6 +101,17 @@ async def web_search(args: dict) -> dict:
     annotated.sort(
         key=lambda a: (a["credible"], a["pdf_url"] is not None, a["result"].get("score") or 0),
         reverse=True,
+    )
+
+    # Everything shown to the agent goes on the run's record, so the report's citations can
+    # be traced back to a search that actually returned them.
+    workspace = active_workspace()
+    workspace.record_sources(
+        (u for a in annotated for u in (a["result"].get("url"), a["pdf_url"])), Tier.FOUND
+    )
+    workspace.record_sources(
+        (u for a in annotated for u in extract_urls(a["result"].get("content") or "")),
+        Tier.MENTIONED,
     )
 
     lines = [f"{len(annotated)} result(s) for {query_text!r}:", ""]

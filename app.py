@@ -344,7 +344,7 @@ def render_report_view(run: dict) -> None:
     if meta.get("error"):
         st.error(meta["error"], icon=":material/error:")
 
-    cols = st.columns(4)
+    cols = st.columns(5)
     cols[0].metric("Papers", len(run["papers"]))
     cols[1].metric("Turns", meta.get("turns", "—"))
     cost = meta.get("cost_usd")
@@ -353,6 +353,29 @@ def render_report_view(run: dict) -> None:
     cols[3].metric(
         "Elapsed", f"{elapsed / 60:.1f} min" if isinstance(elapsed, (int, float)) else "—"
     )
+    # Runs made before citation provenance existed have no "citations" block.
+    citations = meta.get("citations") or {}
+    cited = citations.get("cited")
+    untraced_count = citations.get("untraced", 0)
+    cols[4].metric(
+        "Citations",
+        f"{cited - untraced_count}/{cited}" if isinstance(cited, int) else "—",
+        help="Cited sources that trace back to a search result or page the agent "
+        "retrieved during the run.",
+    )
+
+    untraced = citations.get("untraced_urls") or []
+    if untraced:
+        st.warning(
+            f"{untraced_count} cited source(s) never appeared in any search result or page "
+            "the agent read. Check them before relying on the claims they support.",
+            icon=":material/link_off:",
+        )
+        with st.expander("Untraced citations"):
+            for url in untraced:
+                st.markdown(f"- {url}")
+            if untraced_count > len(untraced):
+                st.caption(f"…and {untraced_count - len(untraced)} more not listed here.")
 
     log_lines = st.session_state.logs.get(run["run_id"])
     tab_names = ["Report", f"Papers ({len(run['papers'])})", "Brief"]

@@ -11,6 +11,7 @@ import httpx
 from claude_agent_sdk import tool
 
 from ..config import DOWNLOAD_CONCURRENCY, DOWNLOAD_HEADERS, MAX_PDF_BYTES
+from ..provenance import Tier
 from ..workspace import active_workspace
 
 def _filename_for(url: str) -> str:
@@ -112,7 +113,10 @@ async def download_pdfs(args: dict) -> dict:
 
         statuses = await asyncio.gather(*(guarded(u) for u in urls))
 
-    saved = sum(1 for s in statuses if s.startswith(("saved", "already")))
+    archived = [u for u, s in zip(urls, statuses) if s.startswith(("saved", "already"))]
+    # A PDF that downloaded demonstrably exists, even if the agent never read it.
+    active_workspace().record_sources(archived, Tier.FOUND)
+    saved = len(archived)
     header = f"{saved}/{len(urls)} PDF(s) available in {papers_dir}:"
     return {
         "content": [{"type": "text", "text": "\n".join([header, *statuses])}],

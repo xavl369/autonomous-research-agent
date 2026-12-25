@@ -7,6 +7,7 @@ file:
     prompts     every system prompt
     briefs      the ResearchBrief -- the whole task, specified up front
     workspace   where artefacts land, and the run.json bookkeeping
+    provenance  tracing a report's citations back to what the tools retrieved
     messaging   how messages reach a watcher (sinks)
     profiles    one agent profile per role the agent can play
     tools/      the four custom tools and the in-process MCP server
@@ -77,6 +78,7 @@ from .legacy import (  # noqa: E402
 )
 from .messaging import print_message  # noqa: E402
 from .pipeline.runner import RunResult, run_autonomous_research  # noqa: E402
+from .provenance import CitationAudit, audit_citations  # noqa: E402
 from .profiles import (  # noqa: E402
     CONVERSATIONALIST,
     LEAD,
@@ -125,6 +127,9 @@ __all__ = [
     "RUNS_DIR",
     "PAPERS_DIR",
     "REPORTS_DIR",
+    # citation provenance
+    "audit_citations",
+    "CitationAudit",
     # configuration
     "MODEL",
     "EFFORT",

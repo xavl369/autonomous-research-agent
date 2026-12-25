@@ -13,6 +13,11 @@ from claude_agent_sdk import ResultMessage
 
 from ..briefs import ResearchBrief
 from ..config import MAX_BUDGET_USD
+from ..provenance import CitationAudit
+
+# Enough untraced links to act on without burying the rest of the verdict; run.json and
+# sources.json hold the rest.
+MAX_UNTRACED_SHOWN = 5
 
 
 @dataclass
@@ -25,6 +30,7 @@ class RunSummary:
     budget_usd: float = MAX_BUDGET_USD
     subresearchers: int = 0
     sub_failures: list[str] = field(default_factory=list)
+    audit: CitationAudit | None = None
 
     @property
     def satisfied(self) -> bool:
@@ -62,6 +68,8 @@ class RunSummary:
             f"                  {'exists, ' + str(size) + ' chars' if size else 'NOT WRITTEN'}",
             f"  PDFs archived : {len(self.brief.papers())} in {self.brief.papers_dir}",
         ]
+        if self.audit is not None:
+            lines += self._render_citations(self.audit)
         if self.subresearchers:
             failed = len(self.sub_failures)
             lines.append(
@@ -86,6 +94,21 @@ class RunSummary:
                 "  a turn/budget cutoff, a refusal, or a search failure are the usual causes.",
             ]
         return "\n".join(lines)
+
+    @staticmethod
+    def _render_citations(audit: CitationAudit) -> list[str]:
+        """Where each cited source came from. Shouts only when something traces to nothing."""
+        untraced = len(audit.untraced)
+        lines = [
+            f"  citations     : {audit.cited} cited -- {audit.read} read, "
+            f"{audit.found} from search, {audit.mentioned} mentioned, "
+            f"{untraced} {'UNTRACED' if untraced else 'untraced'}"
+        ]
+        for url in audit.untraced[:MAX_UNTRACED_SHOWN]:
+            lines.append(f"                  untraced: {url}")
+        if untraced > MAX_UNTRACED_SHOWN:
+            lines.append(f"                  ... and {untraced - MAX_UNTRACED_SHOWN} more")
+        return lines
 
     def print(self) -> None:
         print(self.render())

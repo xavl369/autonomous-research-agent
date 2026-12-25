@@ -28,11 +28,13 @@ from ..config import (
     MIN_LEAD_BUDGET_USD,
     MIN_QUESTIONS_FOR_PARALLEL,
     MODEL,
+    SOURCES_FILENAME,
     parallel_enabled,
     parallel_workers,
 )
 from ..messaging import drain, resolve_sink
 from ..profiles import LEAD
+from ..provenance import CitationAudit
 from ..workspace import RunWorkspace, activate, write_run_meta
 from .decompose import decompose_topic
 from .gate import CompletionGate
@@ -52,6 +54,9 @@ class RunResult:
     subtype: str | None = None
     stop_reason: str | None = None
     error: str | None = None
+    # How the report's links trace back to what the tools returned. Advisory: it never
+    # affects ``achieved``.
+    citations: CitationAudit | None = None
 
     def __bool__(self) -> bool:
         return self.achieved
@@ -165,10 +170,16 @@ async def run_autonomous_research(
         parallel=not isinstance(strategy, SoloStrategy),
     )
 
-    gate = CompletionGate(brief, max_nudges=max_nudges, max_budget_usd=max_budget_usd)
+    workspace = RunWorkspace(brief.run_dir)
+    gate = CompletionGate(
+        brief,
+        max_nudges=max_nudges,
+        max_budget_usd=max_budget_usd,
+        sources=workspace.sources,
+    )
 
     try:
-        with activate(RunWorkspace(brief.run_dir)):
+        with activate(workspace):
             # Gather first. The memos come back as part of the lead's opening prompt
             # rather than as a second turn, so the lead still receives one self-contained
             # handover -- the property the whole brief design rests on.
@@ -198,7 +209,10 @@ async def run_autonomous_research(
                 if result:
                     results.append(result)
 
-                for attempt in range(1, max_nudges + 1):
+                # The gate counts its own nudges -- for a missing report and for untraced
+                # citations -- so this bound is only a backstop, sized so the gate always
+                # gets the last word on why the run stopped.
+                for _ in range(gate.max_nudges + gate.max_citation_nudges + 1):
                     spent = sum(r.total_cost_usd or 0.0 for r in results)
                     decision = gate.decide(result, spent)
                     if not decision.should_nudge:
@@ -206,8 +220,8 @@ async def run_autonomous_research(
                             print(f"\n[gate] {decision.reason}")
                         break
 
-                    print(f"\n[gate] report not written yet -- nudge {attempt}/{max_nudges}\n")
-                    await client.query(gate.nudge_prompt())
+                    print(f"\n[gate] {decision.label}\n")
+                    await client.query(decision.prompt)
                     result = await drain(client, sink)
                     if result:
                         results.append(result)
@@ -217,6 +231,11 @@ async def run_autonomous_research(
         print("[error] run failed: " + failure)
 
     elapsed = time.monotonic() - started
+    audit = gate.audit()
+    try:
+        workspace.sources.save(brief.run_dir / SOURCES_FILENAME)
+    except OSError as exc:  # the record is a diagnostic; losing it must not lose the run
+        print(f"[warn] could not write {SOURCES_FILENAME}: {exc}")
     last = results[-1] if results else None
     outcome = RunResult(
         brief=brief,
@@ -227,6 +246,7 @@ async def run_autonomous_research(
         subtype=last.subtype if last else None,
         stop_reason=last.stop_reason if last else None,
         error=failure,
+        citations=audit,
     )
     write_run_meta(
         brief.run_dir,
@@ -239,6 +259,7 @@ async def run_autonomous_research(
         stop_reason=outcome.stop_reason,
         error=failure,
         papers=len(brief.papers()),
+        citations=audit.as_meta() if audit else None,
         finished_at=datetime.now().isoformat(timespec="seconds"),
     )
     RunSummary(
@@ -248,5 +269,6 @@ async def run_autonomous_research(
         budget_usd=max_budget_usd,
         subresearchers=dossier.subresearchers,
         sub_failures=dossier.failures,
+        audit=audit,
     ).print()
     return outcome
