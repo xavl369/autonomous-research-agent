@@ -12,7 +12,7 @@ through the fan-out code.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Iterable, Protocol
 
 from claude_agent_sdk import (
     AssistantMessage,
@@ -139,6 +139,17 @@ async def drain(client: ClaudeSDKClient, sink: MessageSink) -> ResultMessage | N
         if isinstance(message, ResultMessage):
             final = message
     return final
+
+
+def session_cost(results: Iterable[ResultMessage]) -> float:
+    """What one client session has spent, given the results of its turns so far.
+
+    ``total_cost_usd`` is a *running total* for the session, so the latest figure already
+    includes every earlier turn and adding them up counts the first turns twice. A crashed
+    session can end on a zeroed result, hence the latest non-zero one. Costs of separate
+    sessions do add up.
+    """
+    return next((r.total_cost_usd for r in reversed(list(results)) if r.total_cost_usd), 0.0)
 
 
 def resolve_sink(on_message: Callable[[Any], None] | None) -> MessageSink:

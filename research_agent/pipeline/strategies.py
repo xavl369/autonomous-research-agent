@@ -22,6 +22,7 @@ from ..briefs import ResearchBrief
 from ..config import (
     MIN_LEAD_BUDGET_USD,
     MIN_MEMO_CHARS,
+    MODEL,
     SUBRESEARCH_BUDGET_SHARE,
     SUBRESEARCHER_MAX_TURNS,
 )
@@ -84,8 +85,10 @@ class ParallelStrategy:
         workers: int,
         max_turns: int,
         budget_usd: float,
+        model: str = MODEL,
     ) -> None:
         self.questions = questions
+        self.model = model
         #: Concurrency cap -- how many run at once, not how many there are.
         self.workers = workers
         self.max_turns = min(SUBRESEARCHER_MAX_TURNS, max_turns)
@@ -113,7 +116,9 @@ class ParallelStrategy:
         total = len(self.questions)
         labelled = SubresearcherSink(f"sub {index}/{total}", sink)
         options = SUBRESEARCHER.options(
-            max_turns=self.max_turns, max_budget_usd=self.budget_each
+            max_turns=self.max_turns,
+            max_budget_usd=self.budget_each,
+            model=self.model,
         )
 
         result: ResultMessage | None = None

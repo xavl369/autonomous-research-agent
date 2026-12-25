@@ -17,9 +17,11 @@ import research_agent
 PUBLIC = [
     "ResearchBrief", "EXAMPLE_BRIEF", "RunResult",
     "run_autonomous_research", "ask", "run_conversation", "run_research",
-    "list_runs", "load_run_meta", "print_message", "build_options",
+    "list_runs", "delete_run", "load_run_meta", "print_message", "build_options",
     "audit_citations", "CitationAudit",
     "parallel_enabled", "parallel_workers",
+    "MODELS", "MODEL_ENV_VAR", "MAX_PARALLEL_WORKERS", "default_model", "model_label",
+    "account",
     "MODEL", "EFFORT", "MAX_TURNS_AUTONOMOUS", "MAX_BUDGET_USD", "MAX_NUDGES",
     "MIN_REPORT_CHARS", "PARALLEL_ENV_VAR", "PARALLEL_WORKERS_ENV_VAR",
     "RUNS_DIR", "PAPERS_DIR", "REPORTS_DIR",
@@ -75,7 +77,7 @@ def test_dunder_all_has_no_dangling_names():
 
 @pytest.mark.parametrize(
     "module",
-    ["config", "prompts", "briefs", "workspace", "provenance", "messaging", "profiles",
+    ["account", "config", "prompts", "briefs", "workspace", "provenance", "messaging", "profiles",
      "legacy",
      "cli", "tools", "tools.credibility", "tools.search", "tools.extract",
      "tools.downloads", "tools.reports", "pipeline", "pipeline.gate",

@@ -6,12 +6,36 @@ module so that changing what the agent costs never means reading what the agent 
 """
 
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 # The project root -- the directory holding .env, runs/ and the legacy pools.
 ROOT = Path(__file__).resolve().parent.parent
 
+# The default model, and the one the prompts were tuned against.
 MODEL = "claude-opus-5"
+MODEL_ENV_VAR = "RESEARCH_MODEL"
+
+
+@dataclass(frozen=True)
+class ModelChoice:
+    """One model a run may use, described well enough for a picker."""
+
+    id: str
+    label: str
+    note: str
+
+
+# What the web UI and --model offer. An allow-list rather than free text: a typo would
+# otherwise only surface as an API error after the run folder exists. Every entry must
+# accept adaptive thinking and EFFORT, which the long-horizon profiles always send.
+MODELS = (
+    ModelChoice(MODEL, "Opus 5", "Default. The prompts were tuned for this one."),
+    ModelChoice("claude-opus-5-6", "Opus 5.6", "Newest Opus, priced below Opus 5."),
+    ModelChoice("claude-opus-5-5", "Opus 5.5", "Previous Opus, same price as 5.6."),
+    ModelChoice("claude-sonnet-5-6", "Sonnet 5.6", "Faster, about half the price of Opus 5.6."),
+    ModelChoice("claude-haiku-5-5", "Haiku 5.5", "Cheapest and fastest; expect thinner reports."),
+)
 
 # Stage 4 run configuration. `effort` trades quality against tokens/latency; "xhigh" is
 # the documented starting point for agentic work, "high" is the cheaper default. The
@@ -19,8 +43,7 @@ MODEL = "claude-opus-5"
 EFFORT = "high"
 MAX_TURNS_AUTONOMOUS = 40
 # A brake, not an exact limit. The CLI checks spend *between* model requests, so a single
-# expensive turn sails past it -- a measured run capped at $1.00 spent $2.02. Budget for
-# roughly twice this figure, and watch for "OVERSHOT" in the run summary.
+# expensive request can carry a run past it. Watch for "OVERSHOT" in the run summary.
 MAX_BUDGET_USD = 5.00
 # How many times the completion gate may push the agent to finish (see run_autonomous_research).
 MAX_NUDGES = 2
@@ -72,6 +95,36 @@ def _env_int(name: str, default: int, low: int, high: int) -> int:
         return default
 
 
+def default_model() -> str:
+    """The model a run uses when nobody picks one: RESEARCH_MODEL, else ``MODEL``.
+
+    Read at call time, like the parallel switches. An id that is not on the list falls
+    back rather than raising, as every other setting here does.
+    """
+    raw = (os.getenv(MODEL_ENV_VAR) or "").strip()
+    return raw if raw in {m.id for m in MODELS} else MODEL
+
+
+def resolve_model(model: str | None) -> str:
+    """An explicitly chosen model, checked against the list; ``None`` takes the default.
+
+    Unlike the environment variable, an explicit choice that cannot be honoured is an
+    error: quietly running a different model from the one asked for would be worse.
+    """
+    if model is None:
+        return default_model()
+    if model not in {m.id for m in MODELS}:
+        raise ValueError(
+            f"unknown model {model!r}; choose one of " + ", ".join(m.id for m in MODELS)
+        )
+    return model
+
+
+def model_label(model: str | None) -> str:
+    """The short display name for a model id, or the id itself for one not on the list."""
+    return next((m.label for m in MODELS if m.id == model), model or "unknown model")
+
+
 def parallel_enabled() -> bool:
     """Whether runs fan out across sub-researchers.
 
@@ -87,6 +140,13 @@ def parallel_workers() -> int:
     return _env_int(
         PARALLEL_WORKERS_ENV_VAR, DEFAULT_PARALLEL_WORKERS, 1, MAX_PARALLEL_WORKERS
     )
+
+
+def resolve_workers(workers: int | None) -> int:
+    """An explicit worker count clamped to what is allowed; ``None`` defers to .env."""
+    if workers is None:
+        return parallel_workers()
+    return max(1, min(MAX_PARALLEL_WORKERS, workers))
 
 
 # Every autonomous run gets its own folder under runs/: runs/<run_id>/report.md plus

@@ -13,6 +13,7 @@ Run:
 import asyncio
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import streamlit as st
 from claude_agent_sdk import (
@@ -49,6 +50,9 @@ STATUS_BADGES = {
 }
 
 
+SINGLE, MULTIPLE = "Single agent", "Multiple agents"
+
+
 # --- state ------------------------------------------------------------------------
 
 def init_state() -> None:
@@ -58,6 +62,8 @@ def init_state() -> None:
         "selected_run": None,  # run_id currently open in the main area
         "selected_pdf": None,  # absolute path of the PDF being viewed
         "logs": {},  # run_id -> list of log lines, kept so the log survives reruns
+        "login": None,  # the LoginAttempt in progress, if any
+        "login_note": None,  # how the last attempt ended, when it did not end well
     }
     for key, value in defaults.items():
         st.session_state.setdefault(key, value)
@@ -91,12 +97,144 @@ def pretty_date(raw: str) -> str:
     return raw.replace("T", " ")[:16]
 
 
+# --- sidebar: the Claude account ---------------------------------------------------
+
+@st.cache_data(ttl=60, show_spinner=False)
+def account_status() -> agent.account.AccountStatus:
+    """Cached because asking starts a CLI process, and every click reruns this script."""
+    return agent.account.status()
+
+
+def opened_on_this_computer() -> bool:
+    """Whether the browser and the app share a machine.
+
+    Signing in opens a browser wherever the *app* runs, and signing out affects that
+    machine's Claude Code, so neither belongs in front of someone visiting over a network.
+    This decides what is shown; it is not an access control.
+    """
+    host = urlsplit(f"//{st.context.headers.get('Host') or 'localhost'}").hostname
+    return st.context.ip_address is None and host in ("localhost", "127.0.0.1", "::1")
+
+
+def start_login(console: bool = False) -> None:
+    st.session_state.login_note = None
+    try:
+        st.session_state.login = agent.account.LoginAttempt(console=console)
+    except OSError as exc:
+        st.session_state.login_note = f"Could not start signing in: {exc}"
+
+
+@st.fragment(run_every=2)
+def render_login_progress() -> None:
+    """Polls the sign-in on its own, so the rest of the page does not rerun meanwhile."""
+    login = st.session_state.login
+    if login is None:
+        return
+    state = login.state
+    if state != "waiting":
+        st.session_state.login = None
+        if state in ("failed", "timed out"):
+            st.session_state.login_note = f"Sign-in {state}. Try again."
+        account_status.clear()
+        st.rerun()
+
+    st.caption("Finish signing in on the page that opened in your browser.")
+    if login.url:
+        st.link_button("Open the sign-in page", login.url, width="stretch")
+    code = st.text_input(
+        "Code", placeholder="Only if the page shows you one", key="login_code"
+    )
+    with st.container(horizontal=True):
+        if st.button("Submit code", disabled=not code):
+            login.submit_code(code)
+        if st.button("Cancel"):
+            login.cancel()
+
+
+@st.dialog("Sign out of Claude?")
+def confirm_sign_out() -> None:
+    st.write(
+        "This computer has one Claude Code login. Signing out here also signs out "
+        "Claude Code in VS Code and the terminal."
+    )
+    if st.button("Sign out everywhere", type="primary"):
+        error = agent.account.logout()
+        account_status.clear()
+        if error:
+            st.error(error, icon=":material/error:")
+        else:
+            st.rerun()
+
+
+def render_account() -> bool:
+    """Show who the agent runs as. Returns whether starting a run makes sense."""
+    status = account_status()
+    if not opened_on_this_computer():
+        return status.signed_in is not False
+
+    with st.sidebar.container(border=True):
+        if st.session_state.login is not None:
+            render_login_progress()
+        elif status.signed_in:
+            st.markdown(f":material/account_circle: **{status.summary}**")
+            if status.email:
+                st.caption(status.email)
+            if st.button("Sign out", icon=":material/logout:", type="tertiary"):
+                confirm_sign_out()
+        elif status.signed_in is None:
+            st.warning(status.error, icon=":material/warning:")
+            st.button("Check again", on_click=account_status.clear)
+        else:
+            st.markdown("**Not signed in to Claude**")
+            if st.session_state.login_note:
+                st.caption(st.session_state.login_note)
+            st.button(
+                "Sign in", icon=":material/login:", width="stretch", on_click=start_login
+            )
+            st.button(
+                "Use API billing instead",
+                type="tertiary",
+                on_click=start_login,
+                kwargs={"console": True},
+            )
+    return status.signed_in is not False
+
+
 # --- sidebar: new run + the folder tree -------------------------------------------
 
-def render_new_run_form() -> None:
+def render_run_settings() -> dict:
+    """Model and agent mode. Outside the form, because one choice reveals another."""
+    notes = {m.id: m.note for m in agent.MODELS}
+    ids = list(notes)
+    with st.sidebar:
+        st.subheader("New research", anchor=False)
+        model = st.selectbox(
+            "Model", ids, index=ids.index(agent.default_model()), format_func=agent.model_label
+        )
+        st.caption(notes[model])
+        mode = st.segmented_control(
+            "Agents",
+            [SINGLE, MULTIPLE],
+            default=MULTIPLE if agent.parallel_enabled() else SINGLE,
+            required=True,
+            width="stretch",
+            help=(
+                "Multiple gives each question its own agent, then has a lead agent write "
+                "the report from their notes. It covers more ground, but uses several "
+                "times as much of your allowance."
+            ),
+        )
+        workers = None
+        if mode == MULTIPLE:
+            workers = st.slider(
+                "How many at once", 1, agent.MAX_PARALLEL_WORKERS, agent.parallel_workers()
+            )
+    return {"model": model, "parallel": mode == MULTIPLE, "workers": workers}
+
+
+def render_new_run_form(settings: dict, can_start: bool) -> None:
     """A form batches the inputs so nothing reruns until the user actually submits."""
     with st.sidebar.form("new_run", clear_on_submit=False, border=False):
-        st.subheader("New research", anchor=False)
         topic = st.text_area(
             "Topic",
             placeholder="e.g. the economics of congestion pricing in cities",
@@ -121,22 +259,17 @@ def render_new_run_form() -> None:
                 "Budget (USD)", 0.5, 15.0, float(agent.MAX_BUDGET_USD), step=0.5
             )
             st.caption(
-                "Budget is a brake, not a hard stop -- a run can overshoot it by roughly 2x."
-            )
-            parallel = st.checkbox(
-                "Parallel sub-researchers",
-                value=agent.parallel_enabled(),
-                help=(
-                    "Give each question its own agent, run them all at once, then have a "
-                    "lead agent synthesise their memos into the report. Covers more ground "
-                    "and finishes sooner, but spends several times as much. Starts wherever "
-                    f"{agent.PARALLEL_ENV_VAR} in .env leaves it; ticking it here overrides "
-                    "that for this run only."
-                ),
+                "Budget is a brake, not a hard stop: spend is checked between requests, "
+                "so a run can go somewhat past it."
             )
 
         submitted = st.form_submit_button(
-            "Start research", icon=":material/play_arrow:", type="primary", width="stretch"
+            "Start research",
+            icon=":material/play_arrow:",
+            type="primary",
+            width="stretch",
+            disabled=not can_start,
+            help=None if can_start else "Sign in to Claude first.",
         )
 
     if submitted:
@@ -150,8 +283,42 @@ def render_new_run_form() -> None:
             "min_sources": min_sources,
             "max_turns": max_turns,
             "budget": budget,
-            "parallel": parallel,
+            **settings,
         }
+        st.rerun()
+
+
+@st.dialog("Delete this run?")
+def confirm_delete(run: dict) -> None:
+    files = [f for f in run["dir"].rglob("*") if f.is_file()]
+    megabytes = sum(f.stat().st_size for f in files) / 1024 / 1024
+    contents = "the report and " if run["report_path"] else ""
+    st.markdown(f"**{run['topic']}**")
+    st.write(
+        f"This permanently deletes {contents}{len(run['papers'])} PDF(s), "
+        f"{megabytes:.1f} MB in all. It cannot be undone."
+    )
+    if run["status"] == "running":
+        # Also how a run that was interrupted looks, so this warns rather than refuses.
+        st.warning(
+            "This run is marked as running. If it is still going in another tab or "
+            "terminal, let it finish first.",
+            icon=":material/warning:",
+        )
+    if st.button("Delete permanently", type="primary", icon=":material/delete:"):
+        try:
+            agent.delete_run(run["run_id"])
+        except (OSError, ValueError) as exc:
+            st.error(
+                f"Could not delete it: {exc}. If one of its files is open in another "
+                "program, close it and try again.",
+                icon=":material/error:",
+            )
+            return
+        st.session_state.logs.pop(run["run_id"], None)
+        if st.session_state.selected_run == run["run_id"]:
+            st.session_state.selected_run = None
+            st.session_state.selected_pdf = None
         st.rerun()
 
 
@@ -199,6 +366,13 @@ def render_run_tree() -> None:
                     on_click=open_pdf,
                     args=(run["run_id"], paper),
                 )
+            if st.button(
+                "Delete run",
+                key=f"del_{run['run_id']}",
+                icon=":material/delete:",
+                type="tertiary",
+            ):
+                confirm_delete(run)
 
 
 # --- live run ---------------------------------------------------------------------
@@ -265,9 +439,9 @@ def execute_pending_run(spec: dict) -> None:
 
     st.subheader(spec["topic"], anchor=False)
     st.caption(
-        f"Writing to runs/{brief.run_id}/ · {agent.MODEL} · "
+        f"Writing to runs/{brief.run_id}/ · {agent.model_label(spec['model'])} · "
+        f"{MULTIPLE.lower() if spec['parallel'] else SINGLE.lower()} · "
         f"{spec['max_turns']} turns · ${spec['budget']:.2f} budget"
-        + (" · parallel sub-researchers" if spec.get("parallel") else "")
     )
 
     lines: list[str] = []
@@ -280,9 +454,9 @@ def execute_pending_run(spec: dict) -> None:
                     max_turns=spec["max_turns"],
                     max_budget_usd=spec["budget"],
                     on_message=make_renderer(log, lines),
-                    # spec.get, not spec[...]: a pending dict from a session that
-                    # predates this option should fall back to the .env setting.
-                    parallel=spec.get("parallel"),
+                    model=spec["model"],
+                    parallel=spec["parallel"],
+                    workers=spec["workers"],
                 )
             )
         except Exception as exc:  # surfaced in the UI rather than only in the terminal
@@ -339,7 +513,11 @@ def render_report_view(run: dict) -> None:
     label, icon, color = STATUS_BADGES.get(run["status"], ("Unknown", ":material/help:", "gray"))
     with st.container(horizontal=True, vertical_alignment="center"):
         st.badge(label, icon=icon, color=color)
-        st.caption(f"{pretty_date(run['created_at'])} · runs/{run['run_id']}/")
+        details = [pretty_date(run["created_at"]), agent.model_label(meta.get("model"))]
+        # Runs made before the mode was recorded have no "parallel" entry.
+        if meta.get("parallel") is not None:
+            details.append(MULTIPLE if meta["parallel"] else SINGLE)
+        st.caption(" · ".join([*details, f"runs/{run['run_id']}/"]))
 
     if meta.get("error"):
         st.error(meta["error"], icon=":material/error:")
@@ -453,9 +631,9 @@ def render_welcome() -> None:
 # --- page -------------------------------------------------------------------------
 
 st.sidebar.title("Research agent")
-render_new_run_form()
+can_start = render_account()
+render_new_run_form(render_run_settings(), can_start)
 render_run_tree()
-st.sidebar.caption(f"{agent.MODEL} · effort {agent.EFFORT}")
 
 if not os.environ.get("TAVILY_API_KEY"):
     st.error(

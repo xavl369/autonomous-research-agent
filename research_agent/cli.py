@@ -11,9 +11,15 @@ import sys
 from .briefs import EXAMPLE_BRIEF, ResearchBrief
 from .config import (
     MAX_BUDGET_USD,
+    MAX_PARALLEL_WORKERS,
     MAX_TURNS_AUTONOMOUS,
+    MODEL_ENV_VAR,
+    MODELS,
     PARALLEL_ENV_VAR,
+    PARALLEL_WORKERS_ENV_VAR,
+    default_model,
     parallel_enabled,
+    parallel_workers,
 )
 from .pipeline.runner import run_autonomous_research
 
@@ -68,7 +74,14 @@ async def main() -> None:
         "--budget",
         type=float,
         default=MAX_BUDGET_USD,
-        help=f"Hard spend cap in USD (default {MAX_BUDGET_USD:.2f}).",
+        help=f"Spend cap in USD, checked between requests (default {MAX_BUDGET_USD:.2f}).",
+    )
+    parser.add_argument(
+        "--model",
+        choices=[m.id for m in MODELS],
+        default=None,
+        help=f"Model for every agent in the run. Overrides {MODEL_ENV_VAR} in .env "
+        f"(currently {default_model()}).",
     )
     parser.add_argument(
         "--parallel",
@@ -78,6 +91,14 @@ async def main() -> None:
         f"{PARALLEL_ENV_VAR} in .env for this run; omit to use whatever .env says "
         f"(currently {'on' if parallel_enabled() else 'off'}).",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help=f"How many sub-researchers run at once, 1-{MAX_PARALLEL_WORKERS}. Overrides "
+        f"{PARALLEL_WORKERS_ENV_VAR} in .env (currently {parallel_workers()}); only "
+        "matters for a parallel run.",
+    )
     args = parser.parse_args()
 
     brief = build_brief_from_args(args)
@@ -86,5 +107,7 @@ async def main() -> None:
         max_turns=args.max_turns,
         max_budget_usd=args.budget,
         parallel=args.parallel,
+        model=args.model,
+        workers=args.workers,
     )
     sys.exit(0 if outcome else 1)

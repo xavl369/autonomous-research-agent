@@ -21,7 +21,7 @@ runs/how-noise-cancelling-headphones-work-20260820-232909/
 ## Requirements
 
 - **Python 3.11** (a conda env named `claude-agent-sdk` is what this was developed against)
-- **Node.js** and the **Claude Code CLI**, authenticated. The SDK shells out to the CLI as its transport, so it uses the CLI's own login — there is no `ANTHROPIC_API_KEY` to set.
+- A **Claude account**. The SDK bundles the Claude Code CLI and uses its login, so there is no `ANTHROPIC_API_KEY` to set. Sign in from the web interface, or with `claude auth login`.
 - A **Tavily API key** for web search. [1,000 free credits/month](https://app.tavily.com).
 
 ```
@@ -52,6 +52,8 @@ python -m research_agent "topic" --question "..." --question "..." --min-sources
 | `--max-turns` | 40 | Turn ceiling |
 | `--budget` | 5.00 | Spend cap in USD — see the caveat below |
 | `--parallel` / `--no-parallel` | from `.env` | Fan out across sub-researchers |
+| `--workers` | from `.env` | How many sub-researchers run at once (1–6) |
+| `--model` | from `.env` | Model for every agent in the run |
 
 It exits `0` when the report was written and `1` when it wasn't, so runs can be scripted.
 
@@ -69,6 +71,13 @@ streamlit run app.py
 
 A single page: a sidebar form for starting a run, and a browser for every run on disk — each report and each archived PDF, rendered in place. It reads the `runs/` folder directly, so runs started from the command line show up there too. A run occupies the browser tab for the few minutes it takes.
 
+The sidebar also has:
+
+- **Account** — who the agent runs as, with sign in and sign out. The login is Claude Code's own, so signing out here signs out VS Code and the terminal too. Shown only when the page is opened on the machine running the app. Anthropic does not allow products offered to other people to use claude.ai login without approval; serve anyone but yourself with an API key.
+- **Runs** — every run on disk. **Delete run**, inside each one, removes its folder permanently after asking.
+- **Model** — Opus 5 (default), Opus 5.6, Opus 5.5, Sonnet 5.6 or Haiku 5.5.
+- **Agents** — single or multiple, and how many at once.
+
 ## Configuration
 
 `.env` at the project root, loaded when the package is imported. A real exported environment variable takes precedence, so you can shadow any of these per shell.
@@ -78,6 +87,7 @@ A single page: a sidebar form for starting a run, and a browser for every run on
 | `TAVILY_API_KEY` | — | Required for the search and extract tools |
 | `RESEARCH_PARALLEL` | `false` | Turn on parallel sub-researchers |
 | `RESEARCH_PARALLEL_WORKERS` | `3` | How many run at once (1–6) |
+| `RESEARCH_MODEL` | `claude-opus-5` | Model used when none is picked |
 
 `.env` is gitignored because it holds a real key. `.env.example` documents the shape.
 
@@ -87,13 +97,15 @@ Off by default. When enabled, each question in the brief gets its own agent, all
 
 The point is **context** as much as speed. The lead never sees the pages a sub-researcher read — only the memo it hands back — so a run covers considerably more ground than a single context window holds. A worker that fails costs its question, not the run: the gap is reported to the lead, which researches it directly.
 
-Enable it in `.env`, per run with `--parallel`, or with the checkbox in the web UI.
+Enable it in `.env`, per run with `--parallel`, or with the **Agents** switch in the web UI.
 
 **It costs roughly (workers + 1) times as much.** Budget accordingly.
 
 ## Cost, and what the numbers mean
 
-`--budget` is a **brake, not a hard stop.** The CLI checks spend *between* model requests, so one expensive turn sails past the cap — a measured run capped at $1.00 spent $2.02. Plan for roughly 2× the figure you pass, and watch for `OVERSHOT` in the run summary. In parallel mode that overshoot applies *per worker*.
+`--budget` is a **brake, not a hard stop.** The CLI checks spend *between* model requests, so one expensive request can carry a run past the cap. Watch for `OVERSHOT` in the run summary. In parallel mode that applies *per worker*.
+
+Costs are the SDK's own estimate at API list prices. On a Claude subscription, runs use your plan's allowance instead. Runs recorded before December 25, 2026 may show too high a cost: turns after the first were counted on top of a running total.
 
 A typical single-agent run is $2–4 and a few minutes. Every run prints a summary — goal achieved yes/no, report size, PDFs archived, turns, cost against cap, and why it stopped.
 
@@ -141,6 +153,7 @@ research_agent/
 ├── workspace.py      where artefacts land, and the run.json bookkeeping
 ├── provenance.py     tracing the report's citations back to what was retrieved
 ├── messaging.py      how messages reach a watcher (sinks)
+├── account.py        signing in and out of the Claude account
 ├── profiles.py       one profile per role the agent can play
 ├── legacy.py         stages 1–3, kept as baselines
 ├── cli.py            argument parsing

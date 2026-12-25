@@ -86,9 +86,9 @@ class CompletionGate:
             # A refusal will not be talked around, and re-prompting just burns budget.
             return GateDecision(False, "the model declined this task; not retrying.")
         if spent >= self.max_budget_usd:
-            # max_budget_usd is applied by the CLI *per query*, not per session, so each
-            # nudge would otherwise draw a fresh full allowance and blow through the cap
-            # the caller asked for. Observed: a $0.60 cap spent $1.23 across two queries.
+            # The CLI enforces the lead's cap across the whole session, so a nudge past it
+            # would be cut off almost at once. Stopping here says why, and also covers
+            # what the sub-researchers spent, which the lead's own counter never sees.
             return GateDecision(
                 False,
                 f"report not written, but ${spent:.2f} of the "
@@ -117,7 +117,7 @@ class CompletionGate:
         if refused:
             return GateDecision(False, f"{flagged}; the model declined to continue.")
         if spent >= self.max_budget_usd:
-            # Same per-query budget reasoning as above: a repair would draw a fresh allowance.
+            # A repair rewrites the whole report; with nothing left it would be cut off.
             return GateDecision(False, f"{flagged}; the budget is spent, so no repair.")
         self.citation_nudges += 1
         return GateDecision(

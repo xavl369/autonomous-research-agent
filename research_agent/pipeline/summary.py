@@ -28,6 +28,8 @@ class RunSummary:
     results: list[ResultMessage]
     elapsed_s: float
     budget_usd: float = MAX_BUDGET_USD
+    # Passed in, not summed from ``results``: a session's results carry running totals.
+    cost_usd: float = 0.0
     subresearchers: int = 0
     sub_failures: list[str] = field(default_factory=list)
     audit: CitationAudit | None = None
@@ -35,10 +37,6 @@ class RunSummary:
     @property
     def satisfied(self) -> bool:
         return self.brief.is_satisfied()
-
-    @property
-    def cost_usd(self) -> float:
-        return sum(r.total_cost_usd or 0.0 for r in self.results)
 
     @property
     def turns(self) -> int:

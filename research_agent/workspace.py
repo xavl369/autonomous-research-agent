@@ -14,6 +14,8 @@ written down rather than being folklore.
 from __future__ import annotations
 
 import json
+import os
+import shutil
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator
@@ -139,7 +141,8 @@ def list_runs() -> list[dict[str, Any]]:
 
     runs: list[dict[str, Any]] = []
     for entry in RUNS_DIR.iterdir():
-        if not entry.is_dir():
+        # A dot-folder is a deletion that did not finish, not a run (see delete_run).
+        if not entry.is_dir() or entry.name.startswith("."):
             continue
         meta = load_run_meta(entry)
         papers_dir = entry / "papers"
@@ -162,3 +165,26 @@ def list_runs() -> list[dict[str, Any]]:
 
     runs.sort(key=lambda r: (r["created_at"], r["run_id"]), reverse=True)
     return runs
+
+
+def delete_run(run_id: str) -> None:
+    """Permanently remove one run's folder: report, PDFs and records.
+
+    Raises ``ValueError`` when ``run_id`` does not name a run, or names the one in progress,
+    and ``OSError`` when a file cannot be removed. The id must be the exact name of a folder
+    directly inside ``runs/``, so that no id can point this at anything else.
+    """
+    folder = next(
+        (e for e in RUNS_DIR.iterdir() if e.name == run_id) if RUNS_DIR.is_dir() else iter(()),
+        None,
+    )
+    if folder is None or run_id.startswith(".") or folder.is_symlink() or not folder.is_dir():
+        raise ValueError(f"there is no run called {run_id!r}")
+    if isinstance(_active, RunWorkspace) and _active.root == folder:
+        raise ValueError("this run is still in progress")
+
+    # Rename, then remove. Windows refuses the rename while any file inside is open, which
+    # turns a half-deleted run into one that is untouched and can be tried again.
+    doomed = folder.with_name(f".deleting-{os.urandom(4).hex()}")
+    os.replace(folder, doomed)
+    shutil.rmtree(doomed)

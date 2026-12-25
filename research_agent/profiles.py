@@ -11,8 +11,9 @@ The settings that stay constant across every profile are the interesting ones:
   for *every* profile, deliberately -- the custom tools are granted separately through
   ``mcp_servers``/``allowed_tools``, and the emptiness is what leaves ``save_report`` as
   the agent's only route to writing a file.
-- ``model`` is pinned rather than left to the CLI default, because the prompts are written
-  against this model's behaviour.
+- ``model`` is always set rather than left to the CLI default, because the prompts are
+  written against ``MODEL``'s behaviour. A run may choose another one from ``MODELS``.
+- ``isolated_session()`` cuts the session off from the user's own Claude Code setup.
 """
 
 from __future__ import annotations
@@ -31,6 +32,29 @@ from .prompts import (
 from .tools import RESEARCH_TOOLS, TOOL_NAMES, TOOL_NAMES_SUBRESEARCHER
 
 
+def isolated_session() -> dict:
+    """Options that keep the user's personal Claude Code setup out of a session.
+
+    ``tools=[]`` only disables the *built-in* tools. The CLI also loads whatever the
+    signed-in user has connected (mail, chat, documents) into an agent that spends its
+    time reading untrusted web pages. They also arrive part-way through a run, which
+    rewrites the prompt cache at full price.
+
+    Shared by every session this package opens, so that none of them can be missed.
+    """
+    return {
+        # Only the MCP servers named in these options; none of the user's connectors.
+        "strict_mcp_config": True,
+        # No settings files, CLAUDE.md, hooks or plugins from the user or the project.
+        "setting_sources": [],
+        # Auto memory loads regardless of setting_sources, so it needs its own switch.
+        "env": {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"},
+        # Prompts carry topics and memos built from web text. Without this, an "@path" in
+        # one is expanded into that file's contents.
+        "verbatim_prompts": True,
+    }
+
+
 @dataclass(frozen=True)
 class AgentProfile:
     """One agent configuration, and how it becomes ``ClaudeAgentOptions``."""
@@ -45,11 +69,13 @@ class AgentProfile:
         *,
         max_turns: int = 1,
         max_budget_usd: float = MAX_BUDGET_USD,
+        model: str = MODEL,
     ) -> ClaudeAgentOptions:
         """Build a *fresh* options object. Never share one between sessions."""
         settings: dict = {
+            **isolated_session(),
             "system_prompt": self.system_prompt,
-            "model": MODEL,
+            "model": model,
             "tools": [],
             "max_turns": max_turns,
         }

@@ -183,7 +183,7 @@ def test_a_refusal_is_not_argued_with(tmp_path, monkeypatch):
 
 
 def test_an_exhausted_budget_stops_the_nudging(tmp_path, monkeypatch):
-    """max_budget_usd is applied per query, so each nudge would draw a fresh allowance."""
+    """A nudge past the cap would be cut off almost at once, so it is not sent."""
     monkeypatch.setattr("research_agent.briefs.RUNS_DIR", tmp_path)
     gate = CompletionGate(ResearchBrief(topic="x", run_id="r"), max_budget_usd=1.0)
     decision = gate.decide(FakeResult(), spent=1.0)
@@ -398,7 +398,7 @@ def test_the_summary_flags_an_overshoot():
 
     b = ResearchBrief(topic="x", run_id="r")
     assert "OVERSHOT" in RunSummary(brief=b, results=[R()], elapsed_s=1.0,
-                                    budget_usd=5.0).render()
+                                    budget_usd=5.0, cost_usd=9.0).render()
 
 
 def test_the_summary_counts_returned_memos():

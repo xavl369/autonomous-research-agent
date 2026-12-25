@@ -27,12 +27,13 @@ from ..config import (
     MAX_TURNS_AUTONOMOUS,
     MIN_LEAD_BUDGET_USD,
     MIN_QUESTIONS_FOR_PARALLEL,
-    MODEL,
     SOURCES_FILENAME,
+    model_label,
     parallel_enabled,
-    parallel_workers,
+    resolve_model,
+    resolve_workers,
 )
-from ..messaging import drain, resolve_sink
+from ..messaging import drain, resolve_sink, session_cost
 from ..profiles import LEAD
 from ..provenance import CitationAudit
 from ..workspace import RunWorkspace, activate, write_run_meta
@@ -76,20 +77,26 @@ async def choose_strategy(
     parallel: bool | None,
     max_turns: int,
     max_budget_usd: float,
-) -> ResearchStrategy:
+    model: str,
+    workers: int | None = None,
+) -> tuple[ResearchStrategy, float]:
     """Pick how this run will gather evidence, and say so if it cannot fan out.
 
     ``parallel=None`` defers to RESEARCH_PARALLEL, so neither the CLI nor the web UI has
-    to know the variable exists.
+    to know the variable exists; ``workers=None`` likewise defers to
+    RESEARCH_PARALLEL_WORKERS. Also returns what choosing cost, because splitting a bare
+    topic into questions is a paid call.
     """
     if not (parallel_enabled() if parallel is None else parallel):
-        return SoloStrategy()
+        return SoloStrategy(), 0.0
 
+    split_cost = 0.0
     questions = list(brief.key_questions)
     if not questions:
         # The common case -- a bare topic from the CLI or the web form -- has nothing to
         # divide. Split it first; the report needs an explicit question list regardless.
-        questions = await decompose_topic(brief)
+        split = await decompose_topic(brief, model=model)
+        questions, split_cost = split.questions, split.cost_usd
         if questions:
             brief.key_questions = questions
 
@@ -98,14 +105,33 @@ async def choose_strategy(
             f"[parallel] fewer than {MIN_QUESTIONS_FOR_PARALLEL} questions to divide "
             "-- running as a single agent."
         )
-        return SoloStrategy()
+        return SoloStrategy(), split_cost
 
-    return ParallelStrategy(
+    strategy = ParallelStrategy(
         questions,
-        workers=min(parallel_workers(), len(questions)),
+        workers=min(resolve_workers(workers), len(questions)),
         max_turns=max_turns,
         budget_usd=max_budget_usd,
+        model=model,
     )
+    return strategy, split_cost
+
+
+def request_failure(result: ResultMessage | None) -> str | None:
+    """Why the API turned the lead away, or None if the turn ended any normal way.
+
+    A model the plan does not include, a used-up allowance and an expired sign-in all
+    arrive as an *error result* rather than an exception. Re-prompting cannot fix any of
+    them, and without this the run would read as "ended without a report" and no reason.
+    Hitting our own turn or budget ceiling is not such a failure.
+    """
+    if result is None or not result.is_error:
+        return None
+    if (result.subtype or "").startswith("error_max"):
+        return None
+    detail = result.result or "; ".join(result.errors or []) or result.subtype
+    status = f" (HTTP {result.api_error_status})" if result.api_error_status else ""
+    return f"Claude could not run this request{status}: {detail}"
 
 
 def _print_header(
@@ -113,12 +139,13 @@ def _print_header(
     strategy: ResearchStrategy,
     max_turns: int,
     max_budget_usd: float,
+    model: str,
 ) -> None:
     print("#" * 80)
     print("AUTONOMOUS RESEARCH RUN")
     print("#" * 80)
     print(f"  topic  : {brief.topic}")
-    print(f"  model  : {MODEL} (effort={EFFORT})")
+    print(f"  model  : {model_label(model)} ({model}, effort={EFFORT})")
     print(f"  limits : {max_turns} turns, ${max_budget_usd:.2f}")
     print(f"  mode   : {strategy.describe()}")
     print(f"  folder : {brief.run_dir}")
@@ -132,21 +159,37 @@ async def run_autonomous_research(
     max_nudges: int = MAX_NUDGES,
     on_message: Callable[[Any], None] | None = None,
     parallel: bool | None = None,
+    model: str | None = None,
+    workers: int | None = None,
 ) -> RunResult:
     """Research ``brief`` end to end and return what actually happened.
 
     ``on_message`` receives every SDK message as it arrives; it defaults to printing,
     which is what the CLI wants, while the web UI passes its own renderer instead.
+
+    ``model`` applies to every session of the run -- topic split, sub-researchers and lead.
+    ``model``, ``parallel`` and ``workers`` all take their .env setting when left as None.
     """
+    model = resolve_model(model)
     sink = resolve_sink(on_message)
-    strategy = await choose_strategy(
-        brief, parallel=parallel, max_turns=max_turns, max_budget_usd=max_budget_usd
+    strategy, split_cost = await choose_strategy(
+        brief,
+        parallel=parallel,
+        max_turns=max_turns,
+        max_budget_usd=max_budget_usd,
+        model=model,
+        workers=workers,
     )
-    _print_header(brief, strategy, max_turns, max_budget_usd)
+    _print_header(brief, strategy, max_turns, max_budget_usd, model)
 
     started = time.monotonic()
-    results: list[ResultMessage] = []
+    lead_results: list[ResultMessage] = []
     dossier = Dossier()
+
+    def spent() -> float:
+        """Everything this run has cost so far: separate sessions add up, turns do not."""
+        return split_cost + dossier.cost_usd + session_cost(lead_results)
+
     failure: str | None = None
 
     # Create the folder and record the brief up front, so a run that crashes or is killed
@@ -161,13 +204,14 @@ async def run_autonomous_research(
         audience=brief.audience,
         min_sources=brief.min_sources,
         report_filename=brief.report_filename,
-        model=MODEL,
+        model=model,
         effort=EFFORT,
         max_turns=max_turns,
         budget_usd=max_budget_usd,
         created_at=datetime.now().isoformat(timespec="seconds"),
         status="running",
-        parallel=not isinstance(strategy, SoloStrategy),
+        parallel=isinstance(strategy, ParallelStrategy),
+        workers=strategy.workers if isinstance(strategy, ParallelStrategy) else None,
     )
 
     workspace = RunWorkspace(brief.run_dir)
@@ -184,7 +228,6 @@ async def run_autonomous_research(
             # rather than as a second turn, so the lead still receives one self-contained
             # handover -- the property the whole brief design rests on.
             dossier = await strategy.gather(brief, sink)
-            results.extend(dossier.results)
             if dossier.subresearchers:
                 write_run_meta(
                     brief.run_dir,
@@ -197,24 +240,28 @@ async def run_autonomous_research(
             # both strategies: solo spends nothing, so the lead simply gets the whole
             # budget, and a fan-out that failed cheaply does not leave the lead unable to
             # do the work itself.
-            lead_budget = max(
-                MIN_LEAD_BUDGET_USD,
-                max_budget_usd - sum(r.total_cost_usd or 0.0 for r in results),
+            lead_budget = max(MIN_LEAD_BUDGET_USD, max_budget_usd - spent())
+            options = LEAD.options(
+                max_turns=max_turns, max_budget_usd=lead_budget, model=model
             )
-            options = LEAD.options(max_turns=max_turns, max_budget_usd=lead_budget)
 
             async with ClaudeSDKClient(options=options) as client:
                 await client.query(brief.render(dossier=dossier.text))
                 result = await drain(client, sink)
                 if result:
-                    results.append(result)
+                    lead_results.append(result)
 
                 # The gate counts its own nudges -- for a missing report and for untraced
                 # citations -- so this bound is only a backstop, sized so the gate always
                 # gets the last word on why the run stopped.
                 for _ in range(gate.max_nudges + gate.max_citation_nudges + 1):
-                    spent = sum(r.total_cost_usd or 0.0 for r in results)
-                    decision = gate.decide(result, spent)
+                    refused = request_failure(result)
+                    if refused:
+                        # A finished report stands even if a later repair was turned away.
+                        failure = None if gate.satisfied() else refused
+                        print(f"\n[error] {refused}")
+                        break
+                    decision = gate.decide(result, spent())
                     if not decision.should_nudge:
                         if decision.reason:
                             print(f"\n[gate] {decision.reason}")
@@ -224,7 +271,7 @@ async def run_autonomous_research(
                     await client.query(decision.prompt)
                     result = await drain(client, sink)
                     if result:
-                        results.append(result)
+                        lead_results.append(result)
     except Exception as exc:  # a crashed run must still leave usable state on disk
         failure = f"{type(exc).__name__}: {exc}"
         print("")
@@ -236,11 +283,12 @@ async def run_autonomous_research(
         workspace.sources.save(brief.run_dir / SOURCES_FILENAME)
     except OSError as exc:  # the record is a diagnostic; losing it must not lose the run
         print(f"[warn] could not write {SOURCES_FILENAME}: {exc}")
+    results = [*dossier.results, *lead_results]
     last = results[-1] if results else None
     outcome = RunResult(
         brief=brief,
         achieved=gate.satisfied(),
-        cost_usd=sum(r.total_cost_usd or 0.0 for r in results),
+        cost_usd=spent(),
         turns=sum(r.num_turns or 0 for r in results),
         elapsed_s=elapsed,
         subtype=last.subtype if last else None,
@@ -267,6 +315,7 @@ async def run_autonomous_research(
         results=results,
         elapsed_s=elapsed,
         budget_usd=max_budget_usd,
+        cost_usd=outcome.cost_usd,
         subresearchers=dossier.subresearchers,
         sub_failures=dossier.failures,
         audit=audit,

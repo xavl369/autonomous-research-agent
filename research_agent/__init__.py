@@ -10,6 +10,7 @@ file:
     provenance  tracing a report's citations back to what the tools retrieved
     messaging   how messages reach a watcher (sinks)
     profiles    one agent profile per role the agent can play
+    account     signing in and out of the Claude account the agent runs with
     tools/      the four custom tools and the in-process MCP server
     pipeline/   running a brief: strategies, the completion gate, the summary
     legacy      stages 1-3, kept as baselines
@@ -45,6 +46,7 @@ load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 if hasattr(sys.stdout, "reconfigure"):  # pragma: no cover - stdout may be a pipe in tests
     sys.stdout.reconfigure(encoding="utf-8")
 
+from . import account  # noqa: E402
 from .briefs import (  # noqa: E402
     DEFAULT_AUDIENCE,
     DEFAULT_RECENCY,
@@ -59,12 +61,17 @@ from .config import (  # noqa: E402
     MAX_NUDGES,
     MAX_TURNS_AUTONOMOUS,
     MIN_REPORT_CHARS,
+    MAX_PARALLEL_WORKERS,
     MODEL,
+    MODEL_ENV_VAR,
+    MODELS,
     PAPERS_DIR,
     PARALLEL_ENV_VAR,
     PARALLEL_WORKERS_ENV_VAR,
     REPORTS_DIR,
     RUNS_DIR,
+    default_model,
+    model_label,
     parallel_enabled,
     parallel_workers,
 )
@@ -102,7 +109,7 @@ from .tools import (  # noqa: E402
     web_extract,
     web_search,
 )
-from .workspace import list_runs, load_run_meta  # noqa: E402
+from .workspace import delete_run, list_runs, load_run_meta  # noqa: E402
 
 __all__ = [
     # briefs
@@ -123,19 +130,27 @@ __all__ = [
     "RESEARCH_TASK",
     # runs on disk
     "list_runs",
+    "delete_run",
     "load_run_meta",
     "RUNS_DIR",
     "PAPERS_DIR",
     "REPORTS_DIR",
+    # the Claude account the agent runs with
+    "account",
     # citation provenance
     "audit_citations",
     "CitationAudit",
     # configuration
     "MODEL",
+    "MODELS",
+    "MODEL_ENV_VAR",
+    "default_model",
+    "model_label",
     "EFFORT",
     "MAX_TURNS_AUTONOMOUS",
     "MAX_BUDGET_USD",
     "MAX_NUDGES",
+    "MAX_PARALLEL_WORKERS",
     "MIN_REPORT_CHARS",
     "PARALLEL_ENV_VAR",
     "PARALLEL_WORKERS_ENV_VAR",
