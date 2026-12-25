@@ -4,6 +4,12 @@ An autonomous research agent built on the [Claude Agent SDK](https://docs.claude
 
 It does not ask you anything once it starts. Everything it needs arrives in a single opening brief, and "finished" is defined as a file on disk that the code checks for — not as the agent's own claim to have finished.
 
+![A finished report in the web interface, with its sources, cost and citation check](docs/images/report.png)
+
+- **It finishes on its own.** Code checks that the report exists and sends the agent back to work if it doesn't. See [Why it actually finishes](#why-it-actually-finishes).
+- **Its citations are traced.** Every link in a report is compared with what the agent actually retrieved, and links that match nothing are flagged. See [Citations](#citations-are-checked-against-what-was-retrieved).
+- **One agent or several.** A single agent works through the brief, or each question gets its own agent and a lead writes up the results. See [Parallel sub-researchers](#parallel-sub-researchers).
+
 ```
 python -m research_agent "how noise-cancelling headphones work" \
     --question "What is the signal-processing principle?" \
@@ -20,15 +26,20 @@ runs/how-noise-cancelling-headphones-work-20260820-232909/
 
 ## Requirements
 
-- **Python 3.11** (a conda env named `claude-agent-sdk` is what this was developed against)
+- **Python 3.11**
 - A **Claude account**. The SDK bundles the Claude Code CLI and uses its login, so there is no `ANTHROPIC_API_KEY` to set. Sign in from the web interface, or with `claude auth login`.
 - A **Tavily API key** for web search. [1,000 free credits/month](https://app.tavily.com).
 
 ```
+git clone https://github.com/xavl369/autonomous-research-agent.git
+cd autonomous-research-agent
+conda create -n claude-agent-sdk python=3.11
 conda activate claude-agent-sdk
 pip install -r requirements.txt
 cp .env.example .env        # then paste your Tavily key into it
 ```
+
+Any Python 3.11 virtual environment works in place of conda.
 
 Without the Tavily key the search tools return an explanatory error and the rest of the agent still runs — it just has nothing to research with.
 
@@ -57,9 +68,10 @@ python -m research_agent "topic" --question "..." --question "..." --min-sources
 
 It exits `0` when the report was written and `1` when it wasn't, so runs can be scripted.
 
-**Tests:**
+**Tests** (offline; they need no keys and spend nothing):
 
 ```
+pip install pytest pytest-asyncio
 python -m pytest
 ```
 
@@ -68,6 +80,8 @@ python -m pytest
 ```
 streamlit run app.py
 ```
+
+![The start screen: account, model, agent mode and topic in the sidebar](docs/images/start.png)
 
 A single page: a sidebar form for starting a run, and a browser for every run on disk — each report and each archived PDF, rendered in place. It reads the `runs/` folder directly, so runs started from the command line show up there too. A run occupies the browser tab for the few minutes it takes.
 
@@ -105,7 +119,7 @@ Enable it in `.env`, per run with `--parallel`, or with the **Agents** switch in
 
 `--budget` is a **brake, not a hard stop.** The CLI checks spend *between* model requests, so one expensive request can carry a run past the cap. Watch for `OVERSHOT` in the run summary. In parallel mode that applies *per worker*.
 
-Costs are the SDK's own estimate at API list prices. On a Claude subscription, runs use your plan's allowance instead. Runs recorded before December 25, 2026 may show too high a cost: turns after the first were counted on top of a running total.
+Costs are the SDK's own estimate at API list prices. On a Claude subscription, runs use your plan's allowance instead.
 
 A typical single-agent run is $2–4 and a few minutes. Every run prints a summary — goal achieved yes/no, report size, PDFs archived, turns, cost against cap, and why it stopped.
 
@@ -160,13 +174,14 @@ research_agent/
 ├── tools/            the four custom tools and the MCP server
 └── pipeline/         running a brief: strategies, gate, summary, runner
 app.py                the Streamlit interface
+docs/images/          screenshots for this README
 tests/                the pytest suite
 .env.example          configuration template
 .streamlit/           theme
 runs/                 output, one folder per run (gitignored)
 ```
 
-Modules are organised so that changing one thing means opening one file: prompts live only in `prompts.py`, spend limits only in `config.py`, and the definition of "done" only in `pipeline/gate.py`. `research_agent/__init__.py` is the public surface — importing `research_agent` gives you the API whatever moves underneath, which is why `app.py` needed no change when the single file became a package.
+Modules are organised so that changing one thing means opening one file: prompts live only in `prompts.py`, spend limits only in `config.py`, and the definition of "done" only in `pipeline/gate.py`. `research_agent/__init__.py` is the public surface — importing `research_agent` gives you the API whatever moves underneath.
 
 The code is heavily commented, and the comments carry the reasoning rather than restating the code — why `tools=[]` stays empty, why the extract character budget is not optional, why there is deliberately no "double-check your work" instruction in the system prompt. Read the comment before changing the line under it; several of them look arbitrary and are not.
 
@@ -175,3 +190,7 @@ The code is heavily commented, and the comments carry the reasoning rather than 
 - **One run at a time per process.** The active run folder is module state; the web UI serialises runs. Don't add background or parallel *runs* without replacing it with a per-task context.
 - **No linter configured.** There is a pytest suite (`python -m pytest`), but it covers offline logic only — nothing that spends money runs automatically.
 - The legacy flat `papers/` and `reports/` directories are still used by stages 1–3, which have no run folder of their own. The web UI does not show them.
+
+## License
+
+[MIT](LICENSE)
