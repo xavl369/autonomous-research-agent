@@ -67,7 +67,7 @@ python -m research_agent "topic" --question "..." --question "..." --min-sources
 | `--model` | from `.env` | Model for the run |
 | `--worker-model` | from `.env` | Model for the sub-researchers of a parallel run |
 
-It exits `0` when the report was written and `1` when it wasn't, so runs can be scripted.
+It exits `0` when the report was written, `1` when it wasn't and `130` when it was stopped, so runs can be scripted.
 
 **Tests** (offline; they need no keys and spend nothing):
 
@@ -84,12 +84,14 @@ streamlit run app.py
 
 ![The start screen: account, model, agent mode and topic in the sidebar](docs/images/start.png)
 
-A single page: a sidebar form for starting a run, and a browser for every run on disk — each report and each archived PDF, rendered in place. It reads the `runs/` folder directly, so runs started from the command line show up there too. A run occupies the browser tab for the few minutes it takes.
+A single page: a sidebar form for starting a run, and a browser for every run on disk — each report and each archived PDF, rendered in place. It reads the `runs/` folder directly, so runs started from the command line show up there too.
+
+A run goes on in the background for the few minutes it takes: read other reports, reload the page or open a second tab meanwhile. **Stop** ends it early and keeps whatever it had saved. On the command line, Ctrl+C does the same.
 
 The sidebar also has:
 
 - **Account** — who the agent runs as, with sign in and sign out. The login is Claude Code's own, so signing out here signs out VS Code and the terminal too. Shown only when the page is opened on the machine running the app. Anthropic does not allow products offered to other people to use claude.ai login without approval; serve anyone but yourself with an API key.
-- **Runs** — every run on disk. **Delete run**, inside each one, removes its folder permanently after asking.
+- **Runs** — every run on disk. **Delete run**, inside each one, removes its folder permanently after asking. A run cut off by a crash shows as **Interrupted**.
 - **Model** — Opus 5 (default), Opus 5.6, Opus 5.5, Sonnet 5.6 or Haiku 5.5.
 - **Agents** — single or multiple, how many at once, and which model the sub-researchers use.
 
@@ -170,6 +172,7 @@ research_agent/
 ├── provenance.py     tracing the report's citations back to what was retrieved
 ├── messaging.py      how messages reach a watcher (sinks)
 ├── account.py        signing in and out of the Claude account
+├── background.py     running the agent behind the web page, and stopping it
 ├── profiles.py       one profile per role the agent can play
 ├── legacy.py         stages 1–3, kept as baselines
 ├── cli.py            argument parsing
@@ -189,7 +192,7 @@ The code is heavily commented, and the comments carry the reasoning rather than 
 
 ## Known limits
 
-- **One run at a time per process.** The active run folder is module state; the web UI serialises runs. Don't add background or parallel *runs* without replacing it with a per-task context.
+- **One run at a time per process.** The active run folder is module state, so the web UI refuses to start a second run. Don't allow several at once without replacing it with a per-task context.
 - **No linter configured.** There is a pytest suite (`python -m pytest`), but it covers offline logic only — nothing that spends money runs automatically.
 - The legacy flat `papers/` and `reports/` directories are still used by stages 1–3, which have no run folder of their own. The web UI does not show them.
 

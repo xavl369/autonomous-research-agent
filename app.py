@@ -10,15 +10,14 @@ Run:
     streamlit run app.py
 """
 
-import asyncio
 import os
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import streamlit as st
 from claude_agent_sdk import (
     AssistantMessage,
-    ResultMessage,
     TextBlock,
     ToolResultBlock,
     ToolUseBlock,
@@ -47,6 +46,8 @@ STATUS_BADGES = {
     "incomplete": ("Incomplete", ":material/warning:", "orange"),
     "failed": ("Failed", ":material/error:", "red"),
     "running": ("Running", ":material/pending:", "blue"),
+    "stopped": ("Stopped", ":material/stop_circle:", "orange"),
+    "interrupted": ("Interrupted", ":material/power_off:", "red"),
 }
 
 
@@ -59,10 +60,9 @@ SAME_MODEL = "Same as the main model"
 def init_state() -> None:
     """All session state is created here, so there is one place to look for it."""
     defaults = {
-        "pending": None,  # a brief waiting to be run, set by the form
+        "watching": None,  # run_id this page is following, until it reports how it ended
         "selected_run": None,  # run_id currently open in the main area
         "selected_pdf": None,  # absolute path of the PDF being viewed
-        "logs": {},  # run_id -> list of log lines, kept so the log survives reruns
         "login": None,  # the LoginAttempt in progress, if any
         "login_note": None,  # how the last attempt ended, when it did not end well
     }
@@ -188,7 +188,13 @@ def render_account() -> bool:
             st.markdown(f":material/account_circle: **{status.summary}**")
             if status.email:
                 st.caption(status.email)
-            if st.button("Sign out", icon=":material/logout:", type="tertiary"):
+            if st.button(
+                "Sign out",
+                icon=":material/logout:",
+                type="tertiary",
+                disabled=agent.background.current() is not None,
+                help="Not while a run is going: it uses this login.",
+            ):
                 confirm_sign_out()
         elif status.signed_in is None:
             st.warning(status.error, icon=":material/warning:")
@@ -256,7 +262,7 @@ def render_run_settings() -> dict:
     }
 
 
-def render_new_run_form(settings: dict, can_start: bool) -> None:
+def render_new_run_form(settings: dict, signed_in: bool) -> None:
     """A form batches the inputs so nothing reruns until the user actually submits."""
     with st.sidebar.form("new_run", clear_on_submit=False, border=False):
         topic = st.text_area(
@@ -287,28 +293,38 @@ def render_new_run_form(settings: dict, can_start: bool) -> None:
                 "so a run can go somewhat past it."
             )
 
+        busy = agent.background.current() is not None
+        reason = None if signed_in else "Sign in to Claude first."
+        if busy:
+            reason = "One run at a time. Wait for this one, or stop it."
         submitted = st.form_submit_button(
             "Start research",
             icon=":material/play_arrow:",
             type="primary",
             width="stretch",
-            disabled=not can_start,
-            help=None if can_start else "Sign in to Claude first.",
+            disabled=busy or not signed_in,
+            help=reason,
         )
 
     if submitted:
         if not topic.strip():
             st.sidebar.error("Give it a topic first.", icon=":material/error:")
             return
-        st.session_state.pending = {
-            "topic": topic.strip(),
-            "questions": [q.strip() for q in questions.splitlines() if q.strip()],
-            "audience": audience.strip(),
-            "min_sources": min_sources,
-            "max_turns": max_turns,
-            "budget": budget,
-            **settings,
-        }
+        brief = agent.ResearchBrief(
+            topic=topic.strip(),
+            key_questions=[q.strip() for q in questions.splitlines() if q.strip()],
+            min_sources=min_sources,
+        )
+        if audience.strip():
+            brief.audience = audience.strip()
+        try:
+            agent.background.start(
+                brief, log_entries, max_turns=max_turns, max_budget_usd=budget, **settings
+            )
+        except RuntimeError:  # another tab got there first
+            st.sidebar.error("Another run is still in progress.", icon=":material/error:")
+            return
+        open_report(brief.run_id)
         st.rerun()
 
 
@@ -322,13 +338,6 @@ def confirm_delete(run: dict) -> None:
         f"This permanently deletes {contents}{len(run['papers'])} PDF(s), "
         f"{megabytes:.1f} MB in all. It cannot be undone."
     )
-    if run["status"] == "running":
-        # Also how a run that was interrupted looks, so this warns rather than refuses.
-        st.warning(
-            "This run is marked as running. If it is still going in another tab or "
-            "terminal, let it finish first.",
-            icon=":material/warning:",
-        )
     if st.button("Delete permanently", type="primary", icon=":material/delete:"):
         try:
             agent.delete_run(run["run_id"])
@@ -339,7 +348,6 @@ def confirm_delete(run: dict) -> None:
                 icon=":material/error:",
             )
             return
-        st.session_state.logs.pop(run["run_id"], None)
         if st.session_state.selected_run == run["run_id"]:
             st.session_state.selected_run = None
             st.session_state.selected_pdf = None
@@ -395,45 +403,51 @@ def render_run_tree() -> None:
                 key=f"del_{run['run_id']}",
                 icon=":material/delete:",
                 type="tertiary",
+                disabled=run["status"] == "running",
             ):
                 confirm_delete(run)
 
 
 # --- live run ---------------------------------------------------------------------
 
-def make_renderer(log, lines: list[str]):
-    """Turn raw SDK messages into readable log entries as the run streams."""
+def log_entries(message) -> list[tuple[str, str]]:
+    """What one SDK message adds to the log, as (kind, text) pairs.
 
-    def render(message) -> None:
-        if isinstance(message, AssistantMessage):
-            for block in message.content:
-                if isinstance(block, TextBlock) and block.text.strip():
-                    text = block.text.strip()
-                    lines.append(text)
-                    log.markdown(text[:1500])
-                elif isinstance(block, ToolUseBlock):
-                    name = block.name.rsplit("__", 1)[-1]
-                    icon, label = TOOL_LABELS.get(name, (":material/build:", name))
-                    detail = summarize_tool_call(name, block.input)
-                    entry = f"{icon} **{label}** — {detail}" if detail else f"{icon} **{label}**"
-                    lines.append(entry)
-                    log.markdown(entry)
-        elif isinstance(message, UserMessage):
-            content = message.content if isinstance(message.content, list) else []
-            for block in content:
-                if isinstance(block, ToolResultBlock):
-                    text = block.content
-                    if isinstance(text, list):
-                        text = " ".join(
-                            part.get("text", "") for part in text if isinstance(part, dict)
-                        )
-                    first = str(text).strip().splitlines()[0] if str(text).strip() else ""
-                    if first:
-                        entry = f"↳ {first[:160]}"
-                        lines.append(entry)
-                        log.caption(entry)
+    Called from the run's own thread, so it only builds text and never touches the page.
+    """
+    entries: list[tuple[str, str]] = []
+    if isinstance(message, AssistantMessage):
+        for block in message.content:
+            if isinstance(block, TextBlock) and block.text.strip():
+                entries.append(("text", block.text.strip()[:1500]))
+            elif isinstance(block, ToolUseBlock):
+                name = block.name.rsplit("__", 1)[-1]
+                icon, label = TOOL_LABELS.get(name, (":material/build:", name))
+                detail = summarize_tool_call(name, block.input)
+                entries.append(
+                    ("text", f"{icon} **{label}** — {detail}" if detail else f"{icon} **{label}**")
+                )
+    elif isinstance(message, UserMessage):
+        content = message.content if isinstance(message.content, list) else []
+        for block in content:
+            if isinstance(block, ToolResultBlock):
+                text = block.content
+                if isinstance(text, list):
+                    text = " ".join(
+                        part.get("text", "") for part in text if isinstance(part, dict)
+                    )
+                lines = str(text or "").strip().splitlines()
+                if lines:
+                    entries.append(("detail", f"↳ {lines[0][:160]}"))
+    return entries
 
-    return render
+
+def render_log(entries: list[tuple[str, str]]) -> None:
+    for kind, text in entries:
+        if kind == "detail":
+            st.caption(text)
+        else:
+            st.markdown(text)
 
 
 def summarize_tool_call(name: str, payload) -> str:
@@ -451,57 +465,90 @@ def summarize_tool_call(name: str, payload) -> str:
     return ""
 
 
-def execute_pending_run(spec: dict) -> None:
-    """Run the agent inline, streaming its progress into a status container."""
-    brief = agent.ResearchBrief(
-        topic=spec["topic"],
-        key_questions=spec["questions"],
-        min_sources=spec["min_sources"],
-    )
-    if spec["audience"]:
-        brief.audience = spec["audience"]
+def elapsed_label(run) -> str:
+    seconds = int(time.monotonic() - run.started)
+    return f"{seconds // 60}:{seconds % 60:02d}"
 
-    st.subheader(spec["topic"], anchor=False)
-    st.caption(
-        f"Writing to runs/{brief.run_id}/ · {agent.model_label(spec['model'])} · "
-        f"{MULTIPLE.lower() if spec['parallel'] else SINGLE.lower()} · "
-        f"{spec['max_turns']} turns · ${spec['budget']:.2f} budget"
-    )
 
-    lines: list[str] = []
-    with st.status("Researching…", expanded=True) as status:
-        log = st.container(height=420)
-        try:
-            outcome = asyncio.run(
-                agent.run_autonomous_research(
-                    brief,
-                    max_turns=spec["max_turns"],
-                    max_budget_usd=spec["budget"],
-                    on_message=make_renderer(log, lines),
-                    model=spec["model"],
-                    parallel=spec["parallel"],
-                    workers=spec["workers"],
-                    worker_model=spec["worker_model"],
-                )
-            )
-        except Exception as exc:  # surfaced in the UI rather than only in the terminal
-            status.update(label=f"Run failed: {exc}", state="error")
-            st.error(f"{type(exc).__name__}: {exc}", icon=":material/error:")
-            return
+@st.fragment(run_every=2)
+def render_running_panel() -> None:
+    """Which run is going, on every page. Also what notices that it has ended."""
+    run = agent.background.get(st.session_state.watching)
+    if run is None or not run.running:
+        st.rerun()
+    with st.container(border=True):
+        doing = "Stopping" if run.stop_requested else "Researching"
+        st.markdown(f":material/pending: **{doing}** · {elapsed_label(run)}")
+        st.caption(run.brief.topic[:80])
+        # Not on_click: from a fragment, that would redraw this panel and nothing else.
+        if st.button("View", icon=":material/visibility:", width="stretch"):
+            open_report(run.run_id)
+            st.rerun()
 
-        if outcome.achieved:
-            status.update(label="Research complete", state="complete")
+
+def follow_runs() -> None:
+    """Keep up with the run in progress, whichever tab started it, and say how it ended."""
+    run = agent.background.current()
+    watched = agent.background.get(st.session_state.watching)
+    if watched is not None and watched is not run:
+        if watched.error:
+            st.toast(f"The run failed: {watched.error}", icon=":material/error:")
+        elif watched.outcome is None:
+            st.toast("Run stopped", icon=":material/stop_circle:")
+        elif watched.outcome.achieved:
+            st.toast("Report ready", icon=":material/check:")
         else:
-            status.update(label="Finished without a report", state="error")
+            st.toast("Run ended without a report", icon=":material/warning:")
+    st.session_state.watching = run.run_id if run else None
+    if run:
+        with st.sidebar:
+            render_running_panel()
 
-    st.session_state.logs[brief.run_id] = lines
-    st.session_state.selected_run = brief.run_id
-    st.session_state.selected_pdf = None
-    st.toast(
-        "Report ready" if outcome.achieved else "Run ended without a report",
-        icon=":material/check:" if outcome.achieved else ":material/warning:",
+
+@st.dialog("Stop this run?")
+def confirm_stop(run) -> None:
+    st.write(
+        "The run ends without finishing its report. Papers and any draft already saved "
+        "are kept, and what it has spent so far is not refunded. It can't be resumed."
     )
-    st.rerun()
+    if st.button("Stop the run", type="primary", icon=":material/stop_circle:"):
+        run.stop()
+        st.rerun()
+
+
+# Enough to see what it is doing; the whole log is there once the run ends.
+LIVE_LOG_ENTRIES = 80
+
+
+@st.fragment(run_every=2)
+def render_live_log(run) -> None:
+    entries = list(run.log)
+    if len(entries) > LIVE_LOG_ENTRIES:
+        st.caption(f"Showing the last {LIVE_LOG_ENTRIES} of {len(entries)} entries.")
+    with st.container(height=480, autoscroll=True):
+        if not entries:
+            st.caption("Starting…")
+        render_log(entries[-LIVE_LOG_ENTRIES:])
+
+
+def render_live_run(run) -> None:
+    meta = agent.load_run_meta(run.brief.run_dir)
+    st.subheader(run.brief.topic, anchor=False)
+    with st.container(horizontal=True, vertical_alignment="center"):
+        label, icon, color = STATUS_BADGES["running"]
+        st.badge(label, icon=icon, color=color)
+        details = [models_used(meta)] if meta else []
+        if meta.get("parallel") is not None:
+            details.append(MULTIPLE if meta["parallel"] else SINGLE)
+        if meta.get("budget_usd"):
+            details.append(f"${meta['budget_usd']:.2f} budget")
+        st.caption(" · ".join([*details, f"runs/{run.run_id}/"]))
+    if run.stop_requested:
+        st.info("Stopping. This can take up to 20 seconds.", icon=":material/stop_circle:")
+    elif st.button("Stop", icon=":material/stop_circle:"):
+        confirm_stop(run)
+    st.caption("You can use the rest of the app meanwhile. The run keeps going.")
+    render_live_log(run)
 
 
 # --- main area views --------------------------------------------------------------
@@ -546,12 +593,31 @@ def render_report_view(run: dict) -> None:
 
     if meta.get("error"):
         st.error(meta["error"], icon=":material/error:")
+    if run["status"] == "running":
+        st.info("This run is going in another window or terminal.", icon=":material/pending:")
+    elif run["status"] == "interrupted":
+        st.warning(
+            "The app closed or crashed during this run. What it had saved is below.",
+            icon=":material/power_off:",
+        )
 
     cols = st.columns(5)
     cols[0].metric("Papers", len(run["papers"]))
     cols[1].metric("Turns", meta.get("turns", "—"))
     cost = meta.get("cost_usd")
-    cols[2].metric("Cost", f"${cost:.2f}" if isinstance(cost, (int, float)) else "—")
+    partial = meta.get("cost_partial")
+    if not isinstance(cost, (int, float)) or (partial and not cost):
+        shown = "—"
+    else:
+        shown = f"≥ ${cost:.2f}" if partial else f"${cost:.2f}"
+    cols[2].metric(
+        "Cost",
+        shown,
+        help="The run was stopped, and what it was doing at that moment never reported "
+        "its cost. The real figure is higher."
+        if partial
+        else None,
+    )
     elapsed = meta.get("elapsed_s")
     cols[3].metric(
         "Elapsed", f"{elapsed / 60:.1f} min" if isinstance(elapsed, (int, float)) else "—"
@@ -580,7 +646,8 @@ def render_report_view(run: dict) -> None:
             if untraced_count > len(untraced):
                 st.caption(f"…and {untraced_count - len(untraced)} more not listed here.")
 
-    log_lines = st.session_state.logs.get(run["run_id"])
+    background = agent.background.get(run["run_id"])
+    log_lines = background.log if background else None
     tab_names = ["Report", f"Papers ({len(run['papers'])})", "Brief"]
     if log_lines:
         tab_names.append("Run log")
@@ -599,8 +666,8 @@ def render_report_view(run: dict) -> None:
             st.markdown(text)
         else:
             st.warning(
-                "This run did not produce a report. The run log and papers below may "
-                "still be useful.",
+                "There is no report for this run. Any papers it saved are in the "
+                "Papers tab.",
                 icon=":material/warning:",
             )
 
@@ -636,8 +703,7 @@ def render_report_view(run: dict) -> None:
 
     if log_lines:
         with tabs[3]:
-            for line in log_lines:
-                st.markdown(line)
+            render_log(log_lines)
 
 
 def render_welcome() -> None:
@@ -656,8 +722,9 @@ def render_welcome() -> None:
 # --- page -------------------------------------------------------------------------
 
 st.sidebar.title("Research agent")
-can_start = render_account()
-render_new_run_form(render_run_settings(), can_start)
+signed_in = render_account()
+follow_runs()
+render_new_run_form(render_run_settings(), signed_in)
 render_run_tree()
 
 if not os.environ.get("TAVILY_API_KEY"):
@@ -667,17 +734,14 @@ if not os.environ.get("TAVILY_API_KEY"):
         icon=":material/key_off:",
     )
 
-pending = st.session_state.pending
-if pending:
-    # Cleared before the run so a crash surfaces once instead of looping forever.
-    st.session_state.pending = None
-    execute_pending_run(pending)
+live = agent.background.current()
+runs = {run["run_id"]: run for run in agent.list_runs()}
+selected = runs.get(st.session_state.selected_run)
+if live and live.run_id == st.session_state.selected_run and not st.session_state.selected_pdf:
+    render_live_run(live)
+elif selected is None:
+    render_welcome()
+elif st.session_state.selected_pdf:
+    render_pdf_view(selected)
 else:
-    runs = {run["run_id"]: run for run in agent.list_runs()}
-    current = runs.get(st.session_state.selected_run)
-    if current is None:
-        render_welcome()
-    elif st.session_state.selected_pdf:
-        render_pdf_view(current)
-    else:
-        render_report_view(current)
+    render_report_view(selected)

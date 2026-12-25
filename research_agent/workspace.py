@@ -16,12 +16,40 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import IO, Any, Iterable, Iterator
 
-from .config import PAPERS_DIR, REPORTS_DIR, RUN_META_FILENAME, RUNS_DIR
+from .config import (
+    PAPERS_DIR,
+    REPORTS_DIR,
+    RUN_LOCK_FILENAME,
+    RUN_META_FILENAME,
+    RUNS_DIR,
+)
 from .provenance import SourceLedger, Tier
+
+if os.name == "nt":
+    import msvcrt
+
+    def _lock(handle: IO[bytes]) -> None:
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+
+    def _unlock(handle: IO[bytes]) -> None:
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+else:
+    import fcntl
+
+    def _lock(handle: IO[bytes]) -> None:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _unlock(handle: IO[bytes]) -> None:
+        fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 class Workspace:
@@ -81,8 +109,7 @@ class RunWorkspace(Workspace):
 
 # The ambient workspace the tools resolve against. Module state, so **one run at a time
 # per process** -- two concurrent runs would write into each other's folders. That is fine
-# for a local single-user app (Streamlit blocks the session's script thread during a run),
-# and it is *not* what stage 6 does: every sub-researcher in a fan-out belongs to the same
+# for a local single-user app (background.start refuses a second run), and it is *not* what stage 6 does: every sub-researcher in a fan-out belongs to the same
 # run and shares its folder deliberately. Adding background or parallel *runs* means
 # replacing this with a per-task context.
 _active: Workspace = LegacyWorkspace()
@@ -111,27 +138,84 @@ def activate(workspace: Workspace) -> Iterator[Workspace]:
 # leaves a labelled folder rather than nothing at all -- and a run made from the CLI shows
 # up in the web UI without either knowing about the other.
 
+# The page reads run.json while the run's own thread writes it.
+_meta_lock = threading.Lock()
+
+
+@contextmanager
+def hold_run(run_dir: Path) -> Iterator[None]:
+    """Mark ``run_dir`` as having a live run, for as long as the block lasts.
+
+    A lock rather than a file that merely exists: the system lets go of it however the
+    process ends, so a run that was killed cannot go on looking alive.
+    """
+    run_dir.mkdir(parents=True, exist_ok=True)
+    path = run_dir / RUN_LOCK_FILENAME
+    with open(path, "a+b") as handle:
+        for attempt in range(20):
+            try:
+                _lock(handle)
+                break
+            except OSError:  # perhaps only is_live() taking a look, which is brief
+                if attempt == 19:
+                    raise RuntimeError(f"{run_dir.name} is already running") from None
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            _unlock(handle)
+    try:
+        path.unlink()
+    except OSError:  # someone is looking at it; an unlocked file means nothing anyway
+        pass
+
+
+def is_live(run_dir: Path) -> bool:
+    """Whether some process, this one or another, is working on this run right now."""
+    try:
+        with open(run_dir / RUN_LOCK_FILENAME, "r+b") as handle:
+            try:
+                _lock(handle)
+            except OSError:
+                return True
+            _unlock(handle)
+    except OSError:
+        pass
+    return False
+
 
 def write_run_meta(run_dir: Path, **fields: Any) -> None:
     """Merge ``fields`` into the run's run.json, creating it if needed."""
     run_dir.mkdir(parents=True, exist_ok=True)
     path = run_dir / RUN_META_FILENAME
-    meta: dict[str, Any] = {}
-    if path.exists():
-        try:
-            meta = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            meta = {}
-    meta.update(fields)
-    path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    with _meta_lock:
+        meta = _read_meta(path)
+        meta.update(fields)
+        path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def _read_meta(path: Path) -> dict[str, Any]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
 
 
 def load_run_meta(run_dir: Path) -> dict[str, Any]:
     """Read one run's run.json, tolerating a missing or half-written file."""
-    try:
-        return json.loads((run_dir / RUN_META_FILENAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    with _meta_lock:
+        return _read_meta(run_dir / RUN_META_FILENAME)
+
+
+def _current_meta(run_dir: Path) -> dict[str, Any]:
+    """run.json, except that a run nobody is working on any more is not "running"."""
+    meta = load_run_meta(run_dir)
+    if meta.get("status") == "running" and not is_live(run_dir):
+        # Read again: a run records how it ended just before it lets go of the lock.
+        meta = load_run_meta(run_dir)
+        if meta.get("status") == "running":
+            meta["status"] = "interrupted"
+    return meta
 
 
 def list_runs() -> list[dict[str, Any]]:
@@ -144,7 +228,7 @@ def list_runs() -> list[dict[str, Any]]:
         # A dot-folder is a deletion that did not finish, not a run (see delete_run).
         if not entry.is_dir() or entry.name.startswith("."):
             continue
-        meta = load_run_meta(entry)
+        meta = _current_meta(entry)
         papers_dir = entry / "papers"
         report = entry / meta.get("report_filename", "report.md")
         runs.append(
@@ -180,7 +264,7 @@ def delete_run(run_id: str) -> None:
     )
     if folder is None or run_id.startswith(".") or folder.is_symlink() or not folder.is_dir():
         raise ValueError(f"there is no run called {run_id!r}")
-    if isinstance(_active, RunWorkspace) and _active.root == folder:
+    if is_live(folder) or (isinstance(_active, RunWorkspace) and _active.root == folder):
         raise ValueError("this run is still in progress")
 
     # Rename, then remove. Windows refuses the rename while any file inside is open, which

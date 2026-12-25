@@ -93,6 +93,9 @@ class ParallelStrategy:
         self.model = model
         #: Concurrency cap -- how many run at once, not how many there are.
         self.workers = workers
+        #: Sessions that have ended, as they end. A stopped run never gets its dossier,
+        #: and this is the only record of what those sessions cost.
+        self.finished: list[ResultMessage] = []
         self.max_turns = min(SUBRESEARCHER_MAX_TURNS, max_turns)
         # Workers divide their share; the lead keeps the rest, and gets back whatever they
         # do not actually spend (see the runner).
@@ -131,6 +134,7 @@ class ParallelStrategy:
                     labelled(message)
                     if isinstance(message, ResultMessage):
                         result = message
+                        self.finished.append(message)
         except Exception as exc:
             return "", result, f"{type(exc).__name__}: {exc}"
 

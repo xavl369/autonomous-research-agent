@@ -11,6 +11,7 @@ file:
     messaging   how messages reach a watcher (sinks)
     profiles    one agent profile per role the agent can play
     account     signing in and out of the Claude account the agent runs with
+    background  running the agent in its own thread, for the web page
     tools/      the four custom tools and the in-process MCP server
     pipeline/   running a brief: strategies, the completion gate, the summary
     legacy      stages 1-3, kept as baselines
@@ -46,7 +47,7 @@ load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 if hasattr(sys.stdout, "reconfigure"):  # pragma: no cover - stdout may be a pipe in tests
     sys.stdout.reconfigure(encoding="utf-8")
 
-from . import account  # noqa: E402
+from . import account, background  # noqa: E402
 from .briefs import (  # noqa: E402
     DEFAULT_AUDIENCE,
     DEFAULT_RECENCY,
@@ -134,6 +135,7 @@ __all__ = [
     "list_runs",
     "delete_run",
     "load_run_meta",
+    "background",
     "RUNS_DIR",
     "PAPERS_DIR",
     "REPORTS_DIR",

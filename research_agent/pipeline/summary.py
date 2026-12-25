@@ -33,6 +33,7 @@ class RunSummary:
     subresearchers: int = 0
     sub_failures: list[str] = field(default_factory=list)
     audit: CitationAudit | None = None
+    stopped: bool = False
 
     @property
     def satisfied(self) -> bool:
@@ -52,6 +53,12 @@ class RunSummary:
             return len(self.brief.report_path.read_text(encoding="utf-8"))
         except OSError:
             return 0
+
+    def _cost(self) -> str:
+        # What was under way when a run was stopped never reported its cost.
+        if self.stopped and not self.cost_usd:
+            return "not known"
+        return f"{'at least ' if self.stopped else ''}${self.cost_usd:.4f}"
 
     def render(self) -> str:
         """The summary as text. Returning it rather than printing keeps it testable."""
@@ -76,7 +83,7 @@ class RunSummary:
             )
         lines += [
             f"  turns used    : {self.turns}",
-            f"  cost          : ${self.cost_usd:.4f} (cap ${self.budget_usd:.2f}"
+            f"  cost          : {self._cost()} (cap ${self.budget_usd:.2f}"
             f"{' -- OVERSHOT' if self.overshot else ''})",
             f"  elapsed       : {self.elapsed_s:.0f}s",
         ]
@@ -85,7 +92,9 @@ class RunSummary:
             lines.append(
                 f"  ended on      : subtype={last.subtype} stop_reason={last.stop_reason}"
             )
-        if not self.satisfied:
+        if self.stopped:
+            lines += ["", "  The run was stopped before it finished."]
+        elif not self.satisfied:
             lines += [
                 "",
                 "  The agent did not deliver a complete report. Check the transcript above:",

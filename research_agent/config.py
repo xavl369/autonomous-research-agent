@@ -167,6 +167,8 @@ def resolve_workers(workers: int | None) -> int:
 # 1-3, which have no run of their own.
 RUNS_DIR = ROOT / "runs"
 RUN_META_FILENAME = "run.json"
+# Held open while a run is going; see workspace.hold_run.
+RUN_LOCK_FILENAME = ".lock"
 # Every URL the tools showed the agent, and how close it got to each (see provenance).
 SOURCES_FILENAME = "sources.json"
 PAPERS_DIR = ROOT / "papers"
